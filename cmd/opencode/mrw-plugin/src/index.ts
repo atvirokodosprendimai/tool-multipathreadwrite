@@ -283,6 +283,7 @@ const toolWrite = tool({
       ),
     echoPad: z
       .number()
+      .int()
       .optional()
       .describe("Print N lines after each applied body so a surviving closer is visible. Not a checker. Default 0."),
     strictBalance: z

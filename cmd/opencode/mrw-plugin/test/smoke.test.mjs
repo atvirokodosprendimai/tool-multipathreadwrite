@@ -11,6 +11,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { tool } from "@opencode-ai/plugin";
 import { mrwPlugin } from "../dist/index.js";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -68,6 +69,41 @@ function acks(text) {
   const closed = new Set([...text.matchAll(/^-- ck ([0-9a-f]+) close$/gm)].map((m) => m[1]));
   return open.filter((id) => closed.has(id));
 }
+
+// Compare the schemas OpenCode receives with the binary it runs. The read
+// adapter selects root locally and leaves quiet licensing and plan-only reads
+// to MCP. Both generators are exposed on mrw_write.
+test("OpenCode arguments match the live MCP tool schemas", async (t) => {
+  const dir = worktree(t);
+  const plugin = await tools(dir);
+  const request = { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} };
+  const { result } = JSON.parse(execFileSync(built, ["mcp", "--enable"], {
+    cwd: dir, input: JSON.stringify(request) + "\n", encoding: "utf8", timeout: 10000,
+  }));
+  const z = tool.schema;
+  const camel = (key) => key.replace(/_([a-z])/g, (_, c) => c.toUpperCase());
+  // Documentation and defaults belong to each surface. Zod also emits the
+  // implicit bounds of a JS integer and the type of JSON object keys.
+  function shape({ description, examples, default: fallback, ...spec }) {
+    if (spec.minimum === Number.MIN_SAFE_INTEGER) delete spec.minimum;
+    if (spec.maximum === Number.MAX_SAFE_INTEGER) delete spec.maximum;
+    if (spec.propertyNames?.type === "string" && Object.keys(spec.propertyNames).length === 1) delete spec.propertyNames;
+    return spec;
+  }
+  for (const name of ["mrw_read", "mrw_write"]) {
+    const { inputSchema: server } = result.tools.find((entry) => entry.name === name);
+    const adapter = z.toJSONSchema(z.object(plugin[name].args));
+    const expected = {};
+    for (const [key, spec] of Object.entries(server.properties)) {
+      if (name === "mrw_read" && ["quiet", "sub", "rewrite"].includes(key)) continue;
+      expected[camel(key)] = shape(spec);
+    }
+    if (name === "mrw_read") expected.root = { type: "string" };
+    const actual = Object.fromEntries(Object.entries(adapter.properties).map(([key, spec]) => [key, shape(spec)]));
+    assert.deepEqual(actual, expected, name + " argument types and constraints");
+    assert.deepEqual((adapter.required ?? []).sort(), server.required.map(camel).sort(), name + " required arguments");
+  }
+});
 
 test("instructions can return the core rules or the full guide", async (t) => {
   const dir = worktree(t);
