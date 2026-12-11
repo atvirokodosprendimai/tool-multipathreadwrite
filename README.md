@@ -659,12 +659,12 @@ mrw supports [opencode](https://opencode.ai) through a plugin in this repository
 
 | tool | runs | arguments |
 |---|---|---|
-| `mrw_read` | `mrw mcp`'s `mrw_read` | `specs`, `grep`, `astGrep`, `exclude`, `after`, `ack`, `maxLines`, `maxCols`, `count`, `stat`, `ifChanged`, `filesFrom`, `root` |
-| `mrw_write` | `mrw mcp`'s `mrw_write` | `plan`, `ack`, `dryRun`, `check`, `then`, `format`, `echoPad`, `strictBalance`. In place of `plan`, omit `format` and use `grep` with `sub`, or `astGrep` with `rewrite` (requires ast-grep on PATH). Give `paths` to scope either walk. Omitted or empty paths search the whole checkout. |
+| `mrw_read` | `mrw mcp`'s `mrw_read` | `specs`, `grep`, `astGrep`, `exclude`, `noIgnore`, `after`, `ack`, `maxLines`, `maxCols`, `count`, `stat`, `ifChanged`, `filesFrom`, `root` |
+| `mrw_write` | `mrw mcp`'s `mrw_write` | `plan`, `ack`, `dryRun`, `check`, `then`, `format`, `echoPad`, `strictBalance`. In place of `plan`, omit `format` and use `grep` with `sub`, or `astGrep` with `rewrite` (requires ast-grep on PATH). Both generators accept `paths`, `exclude` and `noIgnore`. |
 | `mrw_check` | `mrw check` | `paths` |
 | `mrw_stats` | `mrw stats` | `json` |
 | `mrw_seen` | `mrw seen` | `prune`, `dryRun` |
-| `mrw_iter` | `mrw iter` | `args`: a verb and its specs, e.g. `["add", "a.go:10-20"]` |
+| `mrw_iter` | `mrw iter` | Omit arguments to list the working set. Use `operation` (`add`, `rm`, `clear`, `note`) with operands in `args`, e.g. `{ operation: "add", args: ["a.go:10-20"] }`. The original `{ args: ["add", "a.go:10-20"] }` still works. |
 | `mrw_version` | `mrw version` | none |
 | `mrw_instructions` | `mrw instructions` | `core: true` returns the eight CLI rules for session start. Omit it or pass `false` for the full guide. |
 
@@ -673,6 +673,10 @@ For a grep inventory, `count: true` returns the matching line count per file and
 To revisit files already in context, pass their earlier header hashes, for example `{ specs: ["a.go", "b.go"], ifChanged: { "a.go": "a1b2c3d4", "b.go": "e5f60718" } }`. Each unchanged file returns a short notice. A changed file returns its requested lines and checkpoints as usual. [Measured reread sizes](docs/bench/opencode-conditional-read.md)
 
 To make the same change at many sites, give `mrw_write` the search and its replacement in place of a plan, and name the files, for example `{ grep: "_loop_exits_early", sub: "_loop_may_exit_early", paths: ["pylint/checkers/base/basic_error_checker.py", "pylint/checkers/looping_iterator_checker.py", "pylint/checkers/refactoring/refactoring_checker.py"] }`. mrw builds one plan, with one hunk per line the replacement changes, and needs no read or `ack` first; if any hunk fails validation, nothing is written. Without `paths`, or with an empty list, it walks the whole checkout, so name the files whenever a match elsewhere must stay. [Measured calls and payload sizes](docs/bench/opencode-grep-sub.md)
+
+For searches and generated writes, `exclude` skips globs matching a root-relative path or basename.
+Use `noIgnore: true` only when you intend to include ignored files, binary files and nested repositories.
+Explicit exclusions still apply. Use `dryRun: true` to preview a generated write.
 
 **Read and write go through the MCP engine, because opencode cuts long output.** It
 truncates a tool's result at 2,000 lines or 50 KiB, and a CLI read has licensed
@@ -685,6 +689,11 @@ those runs stay unwritable (see [MCP](#mcp)). `mrw_write` runs a check only with
 demand. The other six tools run the CLI and answer `exit: N` first, the CLI's
 exit code (see [Exit status](#exit-status)). An answer the server marks as an
 error starts `error:` — a write whose receipt says it applied still landed.
+
+If you cancel a write during its check, the plugin asks the server to stop the check and return the
+receipt. Check `applied` before retrying. An interrupted check leaves an applied change unverified.
+If the server does not answer within ten seconds of cancellation, the plugin stops it and reports
+that the tree state is unknown. Inspect the files before retrying (ADR-219).
 
 ### Setup
 
@@ -721,7 +730,7 @@ and `iter`.
 
 `cmd/opencode/mrw-plugin/test/smoke.test.mjs` drives the built plugin's tools against
 the built binary, a page cut the way opencode cuts one included, and CI runs it on
-Linux. opencode itself is not run in CI.
+Linux and Windows. CI calls the tools directly without starting opencode.
 ## Other commands
 
 `mrw skill` (or `mrw --skill`) prints mrw's Agent Skills `SKILL.md`, and `mrw --skill --dir DIR` installs it as

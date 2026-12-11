@@ -5,7 +5,7 @@
 **Date:** 2026-09-27
 **Owner:** Zy
 **Spec:** None — no spec stage
-**Cross-references:** ADR-010, ADR-037, ADR-088
+**Cross-references:** ADR-010, ADR-037, ADR-088, ADR-205, ADR-219
 **Governs:** `cmd/opencode/mrw-plugin/**`, `opencode.json`
 **Enforced-by:** None — the plugin is TypeScript; `cmd/opencode/mrw-plugin/test/smoke.test.mjs`, run by the task's fence and by CI, drives it against the built binary
 **Served-path change:** a new surface — opencode sessions can call eight `mrw_*` tools; read and write run `mrw mcp`, the rest the CLI. The binary itself is unchanged.
@@ -36,17 +36,17 @@ recorded every line it served before the tool returns, so the part the model nev
 
 1. `mrw_read` and `mrw_write` run `mrw --root <dir> mcp --max-result-chars 40000`: a page stays under
    opencode's 50 KiB limit, and a page cut anyway loses its tail's close markers, which cannot then be
-   acknowledged. `mrw_write` takes `ack` and runs no check; `mrw_check` does.
+   acknowledged. `mrw_write` takes `ack` and runs a check on request (ADR-205).
 2. The plugin resolves `bin/mrw` (`bin/mrw.exe` on Windows) in the session's checkout, else `mrw` on
    `PATH`; with no git worktree (opencode reports `/`) the checkout is the session directory.
 3. The CLI tools return the exit code, stderr and stdout; the MCP tools return the content and say
-   `error:` first on a refusal. A child that stops reading its input is reported, not raised, and an
-   aborted call kills its child.
-4. `--root` names the checkout on both surfaces; `mrw_iter` takes its verb and specs as given.
+   `error:` when the server reports an error. CLI calls kill their child on abort.
+   MCP calls send a cancellation request and wait for the receipt (ADR-219).
+4. `--root` names the checkout on both surfaces. `mrw_iter` accepts a separate `operation` or the original verb at the start of `args`.
 5. Arguments are declared with `tool.schema`, the zod the plugin API ships, and `tsc` refuses unused
    locals and parameters.
 6. `test/smoke.test.mjs` drives the built plugin against the built binary, a cut page included; CI runs
-   it on Linux, and a release waits for it.
+   it on Linux and Windows.
 
 ## Alternatives Considered
 
@@ -85,7 +85,6 @@ See `tasks/`.
 
 - Running the plugin inside opencode in CI (permanent: boundary: opencode is not installed on the runners; the smoke test drives the plugin's exported tools against the real binary instead)
 - Publishing the plugin to npm (permanent: boundary: it is loaded from the checkout's `dist/`; revisit if a caller asks to install it without cloning)
-- Windows in the smoke test (permanent: boundary: the Linux CI job runs it; binary resolution for Windows is one expression, read in review)
 
 ## Risks
 

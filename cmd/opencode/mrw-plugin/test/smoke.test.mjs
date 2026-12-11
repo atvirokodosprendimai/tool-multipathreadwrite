@@ -31,9 +31,9 @@ process.env.MRW_MCP = "off";
 // tmp makes a directory the test removes when it ends.
 function tmp(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  // A process that has just exited on Windows can hold the directory briefly;
-  // ten retries back off linearly, about 5.5 s in all, before it throws.
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+  // After abort Windows can still hold the process directory. Async removal
+  // lets Node finish closing handles between retries, including on EPERM.
+  t.after(() => fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
   return dir;
 }
 
@@ -128,6 +128,22 @@ test("a read carries checkpoints, and a write that acknowledges them lands", asy
   const write = await tl.mrw_write.execute({ plan: "@@ f.txt 2 replace\nTWO\n", ack: ids }, ctx(dir));
   assert.equal(write.metadata.isError, false, write.output);
   assert.equal(fs.readFileSync(path.join(dir, "f.txt"), "utf8"), "one\nTWO\n");
+});
+
+test("concurrent dry runs keep their own plans and leave a namesake file alone", async (t) => {
+  const dir = worktree(t);
+  const tl = await tools(dir);
+  const sentinel = path.join(dir, ".mrw-plan-input");
+  fs.writeFileSync(sentinel, "keep me\n");
+  await Promise.all(["a.txt", "b.txt"].map(async (name) => {
+    const w = await tl.mrw_write.execute({ plan: `@@ ${name} 0 create\nžinutė\n`, dryRun: true }, ctx(dir));
+    assert.equal(w.metadata.isError, false, w.output);
+    const receipt = JSON.parse(w.output.trim().split("\n").at(-1));
+    assert.equal(receipt.dry_run, true);
+    assert.deepEqual(receipt.files.map((file) => file.path), [name]);
+    assert.equal(fs.existsSync(path.join(dir, name)), false);
+  }));
+  assert.equal(fs.readFileSync(sentinel, "utf8"), "keep me\n");
 });
 
 test("grep can count matching lines without serving or licensing them", async (t) => {
@@ -296,6 +312,8 @@ test("a generator given with a plan, or half a generator, is refused and writes 
     [{ rewrite: "" }, "ast_grep and rewrite go together"],
     [{ plan: "@@ f.txt 0 create\nX\n", astGrep: "old($A)", rewrite: "new($A)" }, "makes its own plan: drop plan and format"],
     [{ plan: "@@ f.txt 1 replace\nX\n", paths: ["f.txt"] }, "paths shape the walk of grep with sub"],
+    [{ exclude: ["vendor"] }, "exclude, no_ignore and paths shape the walk"],
+    [{ noIgnore: true }, "exclude, no_ignore and paths shape the walk"],
     [{}, "mrw_write needs a plan"],
   ]) {
     const r = await tl.mrw_write.execute(args, ctx(dir));
@@ -310,6 +328,36 @@ test("a generator given with a plan, or half a generator, is refused and writes 
   const del = await tl.mrw_write.execute({ grep: "ol", sub: "" }, ctx(dir));
   assert.equal(del.metadata.isError, false, del.output);
   assert.equal(fs.readFileSync(path.join(dir, "f.txt"), "utf8"), "d\n");
+});
+
+test("searches and generated writes respect ignore rules and explicit exclusions", async (t) => {
+  const dir = worktree(t);
+  const tl = await tools(dir);
+  const files = path.join(dir, "src");
+  fs.mkdirSync(files);
+  fs.mkdirSync(path.join(dir, ".git"));
+  fs.writeFileSync(path.join(dir, ".gitignore"), "private.txt\n");
+  for (const name of ["keep.txt", "edit.txt", "private.txt"]) {
+    fs.writeFileSync(path.join(files, name), "before\n");
+  }
+  const opts = { grep: "before", exclude: ["keep.txt"] };
+  const read = (noIgnore) => tl.mrw_read.execute({ ...opts, specs: ["src"], noIgnore }, ctx(dir));
+  const normal = await read(false);
+  assert.match(normal.output, /edit\.txt/);
+  assert.doesNotMatch(normal.output, /private\.txt|keep\.txt/);
+  const all = await read(true);
+  assert.match(all.output, /private\.txt/);
+  assert.doesNotMatch(all.output, /keep\.txt/);
+
+  const get = (name) => fs.readFileSync(path.join(files, name), "utf8");
+  for (const noIgnore of [false, true]) {
+    const w = await tl.mrw_write.execute({ ...opts, paths: ["src"], sub: "after", noIgnore }, ctx(dir));
+    assert.equal(w.metadata.isError, false, w.output);
+    assert.equal(get("keep.txt"), "before\n");
+    assert.equal(get("edit.txt"), "after\n");
+    assert.equal(get("private.txt"), noIgnore ? "after\n" : "before\n");
+  }
+  assert.ok(tl.mrw_read.args.noIgnore && tl.mrw_write.args.noIgnore && tl.mrw_write.args.exclude);
 });
 
 test("a page the host cuts licenses only the runs that arrived whole", async (t) => {
@@ -349,7 +397,6 @@ test("a session with no git worktree works in its directory", async (t) => {
   assert.match(read.output, /1\| one/);
 });
 
-
 test("iter takes its verb and specs", async (t) => {
   const dir = worktree(t);
   const tl = await tools(dir);
@@ -357,6 +404,16 @@ test("iter takes its verb and specs", async (t) => {
   assert.equal(add.metadata.exitCode, 0, add.output);
   const list = await tl.mrw_iter.execute({}, ctx(dir));
   assert.match(list.output, /f\.txt/);
+  const iter = (operation, ...args) => tl.mrw_iter.execute({ operation, args }, ctx(dir));
+  assert.equal((await iter("rm", "f.txt")).metadata.exitCode, 0);
+  assert.doesNotMatch((await tl.mrw_iter.execute({}, ctx(dir))).output, /f\.txt/);
+  assert.match((await iter("note", "testing notes")).output, /testing notes/);
+  assert.match((await iter("add", "f.txt:2")).output, /f\.txt:2/);
+  assert.doesNotMatch((await iter("clear")).output, /f\.txt|testing notes/);
+  const failed = await iter("add", "missing.txt");
+  assert.equal(failed.metadata.exitCode, 2);
+  assert.match(failed.output, /stderr: .*missing\.txt/);
+  assert.equal(tl.mrw_iter.args.operation.safeParse("unknown").success, false);
 });
 
 test("without bin/mrw in the worktree, mrw is found on PATH", async (t) => {
@@ -377,6 +434,7 @@ test("a CLI tool reports the exit code of a refusal", async (t) => {
   const seen = await tl.mrw_seen.execute({ dryRun: true }, ctx(dir));
   assert.equal(seen.metadata.exitCode, 2, seen.output);
   assert.match(seen.output, /^exit: 2/);
+  assert.match(seen.output, /stderr: .*--prune/);
 });
 
 // within is how p settled — { value } or { error } — or { late: true } once ms
@@ -402,11 +460,23 @@ const fixtureChild = (port) =>
   's.on("close",()=>process.exit(0));s.on("error",()=>process.exit(0));' +
   "setTimeout(()=>process.exit(0),45000)";
 
-// ADR-089 Decision 3: an aborted call kills its child. The user cancels a check
-// that is running; the call must end as aborted and the check's own child must
-// end with it. A child that is still alive, stalled or suspended, keeps its
-// connection and fails the test.
-test("cancelling a running check aborts the call and ends the check's child", async (t) => {
+test("an already cancelled write never starts the binary", async (t) => {
+  const dir = worktree(t, { noBinary: true });
+  const ac = new AbortController();
+  ac.abort();
+  const missing = path.join(dir, "absent");
+  const tl = await tools(dir);
+  await assert.rejects(tl.mrw_write.execute({ plan: "@@ x.txt 0 create\nX\n" }, {
+    ...ctx(missing), abort: ac.signal,
+  }), { name: "AbortError" });
+});
+
+test("cancelling a running check aborts the call and ends the check's child", (t) => cancelCheck(t, false));
+test("cancelling a running write cancels the check and still answers", (t) => cancelCheck(t, true));
+
+// A connection proves the check started. In the write case the plan has
+// already landed, so a cancellation must preserve its receipt (ADR-219).
+async function cancelCheck(t, write) {
   const saved = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP, XDG_STATE_HOME: process.env.XDG_STATE_HOME };
   const ac = new AbortController();
   const server = net.createServer();
@@ -449,7 +519,10 @@ test("cancelling a running check aborts the call and ends the check's child", as
   const check = `exec '${node.replaceAll("'", "'\\''")}' -e '${fixtureChild(server.address().port)}'`;
   fs.writeFileSync(path.join(dir, ".quality-harness.json"), JSON.stringify({ check }));
   const tl = await tools(dir);
-  call = tl.mrw_check.execute({ paths: ["f.txt"] }, { ...ctx(dir), abort: ac.signal });
+  const context = { ...ctx(dir), abort: ac.signal };
+  call = write
+    ? tl.mrw_write.execute({ plan: "@@ new.txt 0 create\nlanded\n", check: true }, context)
+    : tl.mrw_check.execute({ paths: ["f.txt"] }, context);
   const ready = await within(Promise.race([connected, call.then((value) => ({ early: { value } }), (error) => ({ early: { error } }))]), 15000);
   if (ready.late) assert.fail("the check's child never connected");
   if (ready.value.early) {
@@ -458,13 +531,43 @@ test("cancelling a running check aborts the call and ends the check's child", as
   }
   const child = ready.value;
   ac.abort();
-  const outcome = await within(call, 10000);
-  if (outcome.error?.name !== "AbortError") {
-    assert.fail(`the call was not aborted: ${outcome.late ? "not settled in 10 s" : outcome.error ? String(outcome.error) : outcome.value.output}`);
+  const outcome = await within(call, 15000);
+  if (write) {
+    assert.ok(outcome.value, outcome.error?.message ?? "write never answered");
+    assert.equal(outcome.value.metadata.isError, false, outcome.value.output);
+    const receipt = JSON.parse(outcome.value.output.trim().split("\n").at(-1));
+    assert.equal(receipt.applied, true);
+    assert.equal(receipt.check.skipped, "interrupted");
+    assert.equal(fs.readFileSync(path.join(dir, "new.txt"), "utf8"), "landed\n");
+  } else if (outcome.error?.name !== "AbortError") {
+    assert.fail(`the call was not aborted: ${outcome.late ? "not settled in 15 s" : outcome.error ? String(outcome.error) : outcome.value.output}`);
   }
   const gone = await within(child.closed, 10000);
   if (gone.late) assert.fail("the check's child still holds its connection 10 s after the aborted call");
-});
+}
+
+for (const status of [0, 1]) {
+  test(`check exiting ${status} reports its CLI verdict and leaves the MCP write applied`, async (t) => {
+    const dir = worktree(t);
+    const logs = tmp(t, "mrw-logs-");
+    for (const key of ["TMPDIR", "TMP", "TEMP"]) {
+      const previous = process.env[key];
+      t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+      process.env[key] = logs;
+    }
+    fs.writeFileSync(path.join(dir, ".quality-harness.json"), JSON.stringify({ check: `exit ${status}` }));
+    const tl = await tools(dir);
+    const cli = await tl.mrw_check.execute({}, ctx(dir));
+    assert.equal(cli.metadata.exitCode, status === 0 ? 0 : 3, cli.output);
+    if (status) assert.match(cli.output, /check did not pass/);
+    const w = await tl.mrw_write.execute({ plan: "@@ ok.txt 0 create\nkept\n", check: true }, ctx(dir));
+    assert.equal(w.metadata.isError, false, w.output);
+    const receipt = JSON.parse(w.output.trim().split("\n").at(-1));
+    assert.equal(receipt.applied, true);
+    assert.equal(receipt.check.exit_code, status);
+    assert.equal(fs.readFileSync(path.join(dir, "ok.txt"), "utf8"), "kept\n");
+  });
+}
 
 test("a child that exits without reading its input is reported, not raised", { skip: process.platform === "win32" }, async (t) => {
   const dir = worktree(t, { noBinary: true });
@@ -474,6 +577,49 @@ test("a child that exits without reading its input is reported, not raised", { s
   const write = await tl.mrw_write.execute({ plan: "@@ f.txt 1 replace\n" + "x".repeat(2 << 20) + "\n" }, ctx(dir));
   assert.equal(write.metadata.isError, true, write.output);
   assert.match(write.output, /exited 3/);
+});
+
+test("an oversized request returns the server's null-id error without waiting for abort", async (t) => {
+  const dir = worktree(t);
+  const tl = await tools(dir);
+  const ac = new AbortController();
+  const write = tl.mrw_write.execute({
+    plan: "@@ large.txt 0 create\n" + "x".repeat(64 << 20) + "\n",
+    dryRun: true,
+  }, { ...ctx(dir), abort: ac.signal });
+  const result = await within(write, 10000);
+  if (result.late) {
+    ac.abort();
+    await within(write, 12000);
+    assert.fail("the server was waiting for EOF after refusing the request");
+  }
+  assert.ok(result.value, result.error?.message);
+  assert.equal(result.value.metadata.isError, true);
+  assert.match(result.value.output, /invalid request: the line is longer than/);
+  assert.equal(fs.existsSync(path.join(dir, "large.txt")), false);
+});
+
+test("a server that ignores cancellation leaves the tree state unknown", { skip: process.platform === "win32" }, async (t) => {
+  const dir = worktree(t, { noBinary: true });
+  fs.mkdirSync(path.join(dir, "bin"));
+  fs.writeFileSync(path.join(dir, "bin", "mrw"), "#!/bin/sh\nexec sleep 20\n", { mode: 0o755 });
+  const ac = new AbortController();
+  const tl = await tools(dir);
+  const call = tl.mrw_write.execute({ plan: "@@ x.txt 0 create\nX\n" }, { ...ctx(dir), abort: ac.signal });
+  ac.abort();
+  const outcome = await within(call, 15000);
+  assert.ok(outcome.value, outcome.error?.message ?? "server outlived the grace period");
+  assert.equal(outcome.value.metadata.isError, true);
+  assert.match(outcome.value.output, /tree state is unknown/);
+});
+
+test("an MCP error object reaches the caller as its message", { skip: process.platform === "win32" }, async (t) => {
+  const dir = worktree(t, { noBinary: true });
+  fs.mkdirSync(path.join(dir, "bin"));
+  fs.writeFileSync(path.join(dir, "bin", "mrw"), "#!/bin/sh\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"message\":\"stub says no\"}}'\n", { mode: 0o755 });
+  const w = await (await tools(dir)).mrw_write.execute({ plan: "@@ x.txt 0 create\nX\n" }, ctx(dir));
+  assert.equal(w.metadata.isError, true, w.output);
+  assert.match(w.output, /stub says no/);
 });
 
 test("a write whose check cannot run landed, and the answer does not call it refused", { skip: process.platform === "win32" }, async (t) => {

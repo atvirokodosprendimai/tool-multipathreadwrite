@@ -12673,6 +12673,27 @@ mk380; out=$(printf '@@ u.txt 1-2 delete\n' | e380 write --no-check --json - 2>&
 { [ ! -s "$R380/u.txt" ] && grep -qE '"lines_after": 0$' <<<"$out"; } && ok "380 control: the unmarked file is left empty, lines_after 0" || bad "380 control delete-all: $out"
 rm -rf "$R380" "$WORK/r380.out"
 
+# 387. The MCP engine behind OpenCode honours both walk controls on mrw_write.
+# no_ignore includes ignored files while an explicit exclude still wins.
+fixture
+mkdir -p "$R/.git" "$R/src"
+printf 'ignored.txt\n' > "$R/.gitignore"
+for f in visible ignored excluded; do printf 'before\n' > "$R/src/$f.txt"; done
+for include in false true; do
+  req387='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mrw_write","arguments":{"grep":"before","sub":"after","paths":["src"],"exclude":["excluded.txt"],"no_ignore":'"$include"'}}}'
+  out=$(printf '%s\n' "$req387" | "$MRW" -C "$R" mcp --enable 2>/dev/null)
+  want 0 "$?" "387 mrw_write with no_ignore=$include answers"
+  expected=before
+  if [ "$include" = true ]; then expected=after; fi
+  if jq -e '.result.structuredContent.applied == true' <<<"$out" >/dev/null &&
+     grep -qx after "$R/src/visible.txt" && grep -qx "$expected" "$R/src/ignored.txt" &&
+     grep -qx before "$R/src/excluded.txt"; then
+    ok "387 no_ignore=$include preserves the excluded path and writes only the selected files"
+  else
+    bad "387 no_ignore=$include changed the wrong files or failed: $out"
+  fi
+done
+
 # Nothing this run started may outlive it. Checked after the last row, so every
 # row is covered; §60 above proves an orphan is visible to this group check. A
 # killed process is a zombie until its adopter reaps it, and pgrep lists

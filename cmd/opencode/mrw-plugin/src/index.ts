@@ -13,6 +13,7 @@ import { type Plugin, type ToolContext, tool } from "@opencode-ai/plugin";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { createInterface } from "node:readline";
 
 const z = tool.schema;
 
@@ -41,13 +42,9 @@ function resolveBinary(dir: string): string {
 
 type Run = { stdout: string; stderr: string; exitCode: number };
 
-// run spawns mrw in dir with args, feeds input on stdin and collects the
-// output. A child that exits without reading its input is reported by its exit
-// code, not raised; an aborted call kills the child. env, when given, is the
-// child's environment instead of this process's.
-function run(dir: string, args: string[], abort: AbortSignal, input = "", env?: NodeJS.ProcessEnv): Promise<Run> {
+function run(dir: string, args: string[], abort: AbortSignal): Promise<Run> {
   return new Promise((resolve, reject) => {
-    const proc = spawn(resolveBinary(dir), args, { cwd: dir, env, stdio: ["pipe", "pipe", "pipe"], signal: abort });
+    const proc = spawn(resolveBinary(dir), args, { cwd: dir, signal: abort });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     proc.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
@@ -61,7 +58,7 @@ function run(dir: string, args: string[], abort: AbortSignal, input = "", env?: 
         exitCode: code ?? -1,
       });
     });
-    proc.stdin.end(input);
+    proc.stdin.end();
   });
 }
 
@@ -73,26 +70,84 @@ async function cli(title: string, ctx: ToolContext, args: string[]) {
   return { title, output: `exit: ${r.exitCode}\n${stderr}${r.stdout || "(no output)"}`, metadata: { exitCode: r.exitCode } };
 }
 
-// mcp calls one tool of `mrw mcp` — a single JSON-RPC tools/call on stdin —
-// and reports its content blocks. An error result says so on its first line.
-async function mcp(title: string, ctx: ToolContext, dir: string, name: string, args: Record<string, unknown>) {
+const CANCEL_GRACE_MS = 10_000;
+
+type McpResponse = {
+  result?: { content?: { text?: string }[]; isError?: boolean };
+  error?: { message?: string };
+};
+
+// ADR-219. A write can be on disk before its check finishes. Keep stdin open
+// for cancellation and wait for the receipt that says what actually landed.
+function callMcp(ctx: ToolContext, dir: string, name: string, args: Record<string, unknown>): Promise<McpResponse> {
+  ctx.abort.throwIfAborted();
+  const cwd = root(ctx);
   const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
-  // The binary is the session checkout's; --root names the checkout it serves.
-  // MRW_MCP=on, not --enable: a binary from before ADR-170 ignores the variable
-  // and serves as ever, where it would refuse an unknown flag.
-  const env = { ...process.env, MRW_MCP: "on" };
-  const r = await run(root(ctx), ["--root", dir, "mcp", "--max-result-chars", String(CEILING)], ctx.abort, JSON.stringify(request) + "\n", env);
-  let response: { result?: { content?: { text?: string }[]; isError?: boolean }; error?: { message?: string } } | undefined;
-  for (const line of r.stdout.split("\n")) {
-    try {
-      const msg = JSON.parse(line);
-      if (msg.id === 1) response = msg;
-    } catch {
-      // not a JSON-RPC line
-    }
-  }
-  if (!response?.result) {
-    const why = response?.error?.message ?? (r.stderr.trim() || `mrw mcp exited ${r.exitCode} without an answer`);
+  const argv = ["--root", dir, "mcp", "--max-result-chars", String(CEILING)];
+  // MRW_MCP=on also works with binaries that predate --enable (ADR-170).
+  const proc = spawn(resolveBinary(cwd), argv, { cwd, env: { ...process.env, MRW_MCP: "on" } });
+  return new Promise((resolve, reject) => {
+    let response: McpResponse | undefined;
+    let grace: NodeJS.Timeout | undefined;
+    let stderr = "";
+    // A server can also answer and then fail to exit on EOF. Bound both
+    // waits, keeping any receipt we got before the deadline.
+    const boundShutdown = () => {
+      grace ??= setTimeout(() => {
+        resolve(response ?? { error: { message: "mrw mcp did not answer cancellation within 10 s. The tree state is unknown. Inspect it before retrying." } });
+        proc.kill("SIGKILL");
+      }, CANCEL_GRACE_MS);
+    };
+    const cancel = () => {
+      proc.stdin.write(JSON.stringify({
+        jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: request.id },
+      }) + "\n");
+      boundShutdown();
+    };
+    const cleanup = () => {
+      clearTimeout(grace);
+      ctx.abort.removeEventListener("abort", cancel);
+    };
+
+    proc.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+    // The child can reject a large request before it has drained the pipe.
+    proc.stdin.on("error", () => {});
+    proc.on("error", err => {
+      cleanup();
+      reject(err);
+    });
+    proc.on("close", (code, signal) => {
+      cleanup();
+      const status = signal ? `received ${signal}` : `exited ${code}`;
+      const why = `mrw mcp ${status} without an answer${stderr.trim() ? ": " + stderr.trim() : ""}`;
+      resolve(response ?? { error: { message: why } });
+    });
+    // readline preserves a UTF-8 character split across stdout chunks.
+    createInterface({ input: proc.stdout }).on("line", line => {
+      if (response) return;
+      try {
+        const msg = JSON.parse(line);
+        // ADR-104: an oversized request is refused before the server can
+        // read its id. This process only handles one request.
+        const protocolError = msg?.id === null && msg.error;
+        if (!protocolError && (msg?.id !== request.id || (!msg.result && !msg.error))) return;
+        response = msg;
+      } catch {
+        return; // not a JSON-RPC line
+      }
+      ctx.abort.removeEventListener("abort", cancel);
+      proc.stdin.end();
+      boundShutdown();
+    });
+    proc.stdin.write(JSON.stringify(request) + "\n");
+    ctx.abort.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+async function mcp(title: string, ctx: ToolContext, dir: string, name: string, args: Record<string, unknown>) {
+  const response = await callMcp(ctx, dir, name, args);
+  if (!response.result) {
+    const why = response.error?.message ?? "missing MCP result";
     return { title, output: `error: ${why}`, metadata: { isError: true } };
   }
   const text = (response.result.content ?? []).map((c) => c.text ?? "").join("\n\n");
@@ -152,6 +207,7 @@ const toolRead = tool({
         "Globs to skip, matched against the root-relative path and the basename ('*_test.go', " +
           "'vendor'). Only with grep or astGrep: without them it is refused.",
       ),
+    noIgnore: z.boolean().optional().describe("Include ignored files, binary files and nested repositories when searching with grep or astGrep."),
     after: z.string().optional().describe("The next_index of an INDEX page, to fetch the next page."),
     maxLines: z.number().int().min(0).optional().describe("Serve at most this many lines of each spec; 0 serves headers only. The rest is WITHHELD and licenses nothing."),
     maxCols: z.number().int().min(0).optional().describe("Limit long lines to a window of this many characters around the first match, or at the start. Zero keeps full lines. A shortened line cannot be acknowledged. Omit when count is true."),
@@ -172,7 +228,7 @@ const toolRead = tool({
   },
   async execute(args, ctx) {
     const dir = args.root ?? root(ctx);
-    const call = set(args, { specs: "specs", grep: "grep", astGrep: "ast_grep", exclude: "exclude", after: "after", ack: "ack", maxLines: "max_lines", maxCols: "max_cols", count: "count", stat: "stat", ifChanged: "if_changed", filesFrom: "files_from" });
+    const call = set(args, { specs: "specs", grep: "grep", astGrep: "ast_grep", exclude: "exclude", noIgnore: "no_ignore", after: "after", ack: "ack", maxLines: "max_lines", maxCols: "max_cols", count: "count", stat: "stat", ifChanged: "if_changed", filesFrom: "files_from" });
     return mcp("mrw read", ctx, dir, "mrw_read", call);
   },
 });
@@ -250,11 +306,14 @@ const toolWrite = tool({
       .array(z.string())
       .optional()
       .describe("Root-relative files and directories to search with either generator. Omitted or empty searches the whole checkout."),
+    exclude: z.array(z.string()).optional().describe("Skip matching paths or basenames when generating a plan with grep or astGrep."),
+    noIgnore: z.boolean().optional().describe("Include ignored files, binary files and nested repositories when generating a plan. Explicit exclusions still apply."),
   },
   async execute(args, ctx) {
     const call = set(args, {
       plan: "plan", ack: "ack", dryRun: "dry_run", check: "check", then: "then", format: "format", echoPad: "echo_pad", strictBalance: "strict_balance",
       grep: "grep", sub: "sub", astGrep: "ast_grep", rewrite: "rewrite", paths: "paths",
+      exclude: "exclude", noIgnore: "no_ignore",
     });
     return mcp("mrw write", ctx, root(ctx), "mrw_write", call);
   },
@@ -265,7 +324,7 @@ const toolCheck = tool({
     "Run the project's declared check, scoped to the working set or to the paths you name. " +
     "After mrw_write, name the files it wrote: with no paths the check covers the working set " +
     "(mrw_iter), which a write does not change. NOT read-only: the declared command may " +
-    "generate code or write fixtures.",
+    "generate code or write fixtures. Exit 0 means passed, 2 includes no runnable check, 3 means the check did not pass.",
   args: {
     paths: z.array(z.string()).optional().describe("Files or directories to check; omit for the working set."),
   },
@@ -305,13 +364,16 @@ const toolSeen = tool({
 
 const toolIter = tool({
   description:
-    "Show or edit the working set, the specs mrw is carrying. No args prints it; otherwise " +
-    "args is a verb and its specs: ['add', 'a.go:10-20'], ['rm', 'a.go'], ['clear'], ['note', 'text'].",
+    "Show the working set with no arguments. To edit it, supply operation and put its operands in args. " +
+    "The original form with the verb first in args also works.",
   args: {
-    args: z.array(z.string()).optional(),
+    operation: z.enum(["add", "rm", "clear", "note"]).optional(),
+    args: z.array(z.string()).optional().describe("Specs for add, paths or specs for rm, text for note. Omit for clear."),
   },
   async execute(args, ctx) {
-    return cli("mrw iter", ctx, ["iter", ...(args.args ?? [])]);
+    const operands = args.args ?? [];
+    const argv = args.operation ? [args.operation, ...operands] : operands;
+    return cli("mrw iter", ctx, ["iter", "--", ...argv]);
   },
 });
 

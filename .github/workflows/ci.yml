@@ -296,7 +296,7 @@ jobs:
   # below keeps that name.
   windows-shard:
     runs-on: windows-latest
-    timeout-minutes: 58
+    timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
@@ -339,6 +339,23 @@ jobs:
           if grep -qx 'github.com/atvirokodosprendimai/tool-multipathreadwrite/cmd/mrw' <<<"$pkgs"; then
             go test -count=1 -v -run '^TestEveryPrintedReadLineServesTheLogInItsShell$' ./cmd/mrw/
           fi
+      # Keep the existing required job names. Only one shard needs Node.
+      - uses: actions/setup-node@v4
+        if: matrix.shard == 0
+        timeout-minutes: 5
+        with:
+          node-version: 24
+      - name: Smoke test the OpenCode plugin on Windows
+        if: matrix.shard == 0
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -euo pipefail
+          go build -o bin/mrw.exe ./cmd/mrw
+          cd cmd/opencode/mrw-plugin
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
 
   # The name branch protection requires. It exists to collapse the six shards
   # into one context, and it must FAIL when any of them does.
