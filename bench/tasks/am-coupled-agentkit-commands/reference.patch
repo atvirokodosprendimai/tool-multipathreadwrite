@@ -12,9 +12,14 @@ index a9260e8..a3814f9 100644
  	hooksFile:      "settings.json",
  	agentsDir:      "agents",
 diff --git a/clients/claude-code/installer_test.go b/clients/claude-code/installer_test.go
-index e977a3d..18572e8 100644
+index e977a3d..4da6fd7 100644
 --- a/clients/claude-code/installer_test.go
 +++ b/clients/claude-code/installer_test.go
+@@ -105,3 +105,3 @@
+ 	// Commands + both hooks must be on disk.
+-	for _, rel := range []string{"commands/am.md", "commands/load-skill.md", hookFile, verifyHookFile, sessionEndHookFile, statsHelperFile} {
++	for _, rel := range []string{"Commands/am.md", "Commands/load-skill.md", hookFile, verifyHookFile, sessionEndHookFile, statsHelperFile} {
+ 		if _, err := os.Stat(filepath.Join(dir, rel)); err != nil {
 @@ -569,7 +569,7 @@ func TestInstallCodexCore(t *testing.T) {
  			t.Errorf("expected %s written: %v", rel, err)
  		}
@@ -24,32 +29,6 @@ index e977a3d..18572e8 100644
  		t.Error("codex install wrote a commands/ dir; codex reads prompts/")
  	}
  
-diff --git a/clients/claude-code/plugin_test.go b/clients/claude-code/plugin_test.go
-index 55cf695..8aef7bd 100644
---- a/clients/claude-code/plugin_test.go
-+++ b/clients/claude-code/plugin_test.go
-@@ -580,7 +580,7 @@ func TestDoctorPrintsTheDuplicatedVerdict(t *testing.T) {
- // paths ship the same directory, the one that enumerates rather than allowlists is
- // the one that ships the surprise.
- func TestThePluginShipsNoStrayCommand(t *testing.T) {
--	entries, err := os.ReadDir("commands")
-+	entries, err := os.ReadDir("Commands")
- 	if err != nil {
- 		t.Fatal(err)
- 	}
-diff --git a/clients/claude-code/regroundwake_test.go b/clients/claude-code/regroundwake_test.go
-index cd5ec5a..2845eb2 100644
---- a/clients/claude-code/regroundwake_test.go
-+++ b/clients/claude-code/regroundwake_test.go
-@@ -67,7 +67,7 @@ func TestACompactionWakesTheSessionThroughTheMonitor(t *testing.T) {
- 				t.Fatal(err)
- 			}
- 
--			doc, err := os.ReadFile(filepath.Join("commands", "am.md"))
-+			doc, err := os.ReadFile(filepath.Join("Commands", "am.md"))
- 			if err != nil {
- 				t.Fatal(err)
- 			}
 diff --git a/clients/claude-code/updateskill_test.go b/clients/claude-code/updateskill_test.go
 index 27d52e6..ad9d742 100644
 --- a/clients/claude-code/updateskill_test.go
