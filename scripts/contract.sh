@@ -12694,6 +12694,27 @@ for include in false true; do
   fi
 done
 
+# 388. #832: a wide --sub and a narrow one both replace one line. Only the
+# former shortens it. A rejected substitution must leave the file alone.
+fixture
+printf '%s\n' '- NAME.md | private | size=46' '- size=46' > "$R/index.md"
+out=$("$MRW" -C "$R" write --grep 'size=46' --sub '$2' index.md 2>&1)
+want 2 "$?" "388 a missing capture is refused"
+if grep -q 'shrank' <<<"$out" || ! grep -q 'private' "$R/index.md"; then
+  bad "388 a refusal reported or wrote a change: $out"
+else
+  ok "388 a refusal reports no shrinkage"
+fi
+out=$("$MRW" -C "$R" write --grep '(NAME[.]md .*|)size=46' --sub 'size=40' index.md 2>&1)
+want 0 "$?" "388 substitute both lines"
+if grep -Fq 'index.md 1 replace  -1 +1  (line shrank by 20 bytes)' <<<"$out" &&
+   [ "$(grep -c 'shrank' <<<"$out")" = 1 ] && ! grep -q 'private' <<<"$out" &&
+   cmp -s "$R/index.md" <(printf '%s\n' '- size=40' '- size=40'); then
+  ok "388 only the shorter line reports the loss in bytes"
+else
+  bad "388 substitution receipt: $out"
+fi
+
 # Nothing this run started may outlive it. Checked after the last row, so every
 # row is covered; §60 above proves an orphan is visible to this group check. A
 # killed process is a zombie until its adopter reaps it, and pgrep lists

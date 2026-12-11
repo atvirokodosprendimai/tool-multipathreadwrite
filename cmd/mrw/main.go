@@ -2354,6 +2354,7 @@ held or went unchecked.`,
 					Force:         cmd.Bool("force"),
 					EchoPad:       cmd.Int("echo-pad"),
 					Preview:       cmd.Bool("dry-run") && planned, // ADR-164: a plan maker's dry run shows each change
+					SameCallSub:   cmd.IsSet("sub"),
 					StrictBalance: cmd.Bool("strict-balance"),
 					// ADR-200: a plan mrw built from the file as it is (--sub,
 					// --rewrite, a foreign format) is not a typed one.
@@ -3295,6 +3296,9 @@ func reportMode(w io.Writer, res apply.Result, quiet, terse bool) error {
 			// set on every from= hunk), so a wrong source range shows here.
 			if h.BodyFrom != "" {
 				bounds += fmt.Sprintf(" copied %s from %q to %q", h.BodyFrom, h.CopiedFirst, h.CopiedLast)
+			}
+			if note := h.SubNote(); note != "" {
+				bounds += "  " + note
 			}
 			fmt.Fprintf(out, "ok   %s %s %s  -%d +%d%s\n", h.Path, h.PlanAddr(), h.Op, h.Removed, h.Added, bounds)
 			if !terse {

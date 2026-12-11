@@ -222,6 +222,17 @@ test("a write without the acknowledgement, or to a file never read, is refused",
   assert.equal(fs.readFileSync(path.join(dir, "g.txt"), "utf8"), "never\nread\n");
 });
 
+test("a wide substitution reports the loss without printing the original line", async (t) => {
+  const dir = worktree(t, { content: "- NAME.md | private | size=46\n" });
+  const result = await (await tools(dir)).mrw_write.execute({
+    grep: "NAME[.]md .*size=46", sub: "size=40", paths: ["f.txt"],
+  }, ctx(dir));
+  assert.equal(result.metadata.isError, false, result.output);
+  assert.match(result.output, /ok f\.txt 1 \(line shrank by 20 bytes\)/);
+  assert.doesNotMatch(result.output, /private/);
+  assert.equal(fs.readFileSync(path.join(dir, "f.txt"), "utf8"), "- size=40\n");
+});
+
 // ADR-161 through the plugin: grep with sub builds the plan, so a rename lands in
 // one call with no read or ack, and it lands exactly what the hand-written plan
 // lands. paths scopes the walk: a match outside it is kept; without paths it is

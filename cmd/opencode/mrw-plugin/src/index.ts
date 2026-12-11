@@ -299,7 +299,7 @@ const toolWrite = tool({
     sub: z
       .string()
       .optional()
-      .describe("The replacement for grep, with ${1} for a capture group and $$ for a dollar sign; an empty one deletes each match. Needs grep."),
+      .describe("Replaces each entire grep match. Use dryRun to preview broad patterns. Use ${1} for a capture group, $$ for a dollar sign, or an empty string to delete each match."),
     astGrep: z.string().optional().describe("Structural pattern for the ast-grep CLI on PATH. Pair with rewrite."),
     rewrite: z.string().optional().describe("Replacement template for astGrep, e.g. fresh($B, $A) for old($A, $B)."),
     paths: z

@@ -158,3 +158,35 @@ func TestAPlainDryRunShowsNoPreview(t *testing.T) {
 		t.Errorf("a skipped hunk beside a refused one: exit %d, want 1 and no before or after:\n%s%s", code, out, errOut)
 	}
 }
+
+// #832: a broad regexp can remove much more than the token the caller meant
+// to replace. Make the loss visible without turning real writes into previews.
+func TestASubShowsHowFarEachLineShrank(t *testing.T) {
+	root, run := subRun(t)
+	subTree(t, root, map[string]string{"index.md": "- NAME.md | private | size=46\r\n- size=46\r\n"})
+	out, errOut, code := run("", "write", "--grep", "(NAME[.]md .*|)size=46", "--sub", "size=40", "index.md")
+	if code != 0 || !strings.Contains(out, "ok   index.md 1 replace  -1 +1  (line shrank by 20 bytes)") ||
+		strings.Count(out, "shrank") != 1 || strings.Contains(out, "private") {
+		t.Errorf("wide and narrow matches: exit %d:\n%s%s", code, out, errOut)
+	}
+	if got := subFile(t, root, "index.md"); got != "- size=40\r\n- size=40\r\n" {
+		t.Errorf("sub changed semantics: %q", got)
+	}
+
+	// ADR-214 restores the mark even when the pattern consumes it.
+	subTree(t, root, map[string]string{"marked.txt": "\ufeffone\n"})
+	out, errOut, code = run("", "write", "--grep", "^.one", "--sub", "ONE", "marked.txt")
+	if code != 0 || strings.Contains(out, "shrank") || subFile(t, root, "marked.txt") != "\ufeffONE\n" {
+		t.Errorf("a restored mark counted as lost: exit %d:\n%s%s", code, out, errOut)
+	}
+	out, errOut, code = run("", "write", "--grep", "^.ONE", "--sub", "ON", "marked.txt")
+	if code != 0 || !strings.Contains(out, "(line shrank by 1 byte)") || subFile(t, root, "marked.txt") != "\ufeffON\n" {
+		t.Errorf("one byte lost beside the restored mark: exit %d:\n%s%s", code, out, errOut)
+	}
+
+	subTree(t, root, map[string]string{"a.md": "long\n", "b.go": "long{\n"})
+	out, errOut, code = run("", "write", "--strict-balance", "--grep", "long[{]?", "--sub", "x", "a.md", "b.go")
+	if code != 1 || strings.Contains(out, "shrank") || subFile(t, root, "a.md") != "long\n" {
+		t.Errorf("refused plan reported a change: exit %d:\n%s%s", code, out, errOut)
+	}
+}

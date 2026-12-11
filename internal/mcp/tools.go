@@ -1096,6 +1096,7 @@ func writeTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
 			// ADR-208: ast_grep with rewrite, in this call, is not judged for the line
 			// after each span; the plan maker licensed it.
 			SameCallRewrite: a.Rewrite != nil && a.hasAst(),
+			SameCallSub:     a.Sub != nil && a.hasGrep(),
 			Preview:         a.DryRun && (a.hasGrep() || a.hasAst())}}) // ADR-164: a plan maker's dry run shows each change
 	if err != nil {
 		return errorResult(gateRefusal(err)), nil
@@ -1286,7 +1287,7 @@ func errText(err error) string {
 func writeReport(res apply.Result, hunks []apply.HunkResult, applyErr error, elided string) string {
 	var b bytes.Buffer
 	for _, h := range hunks {
-		fmt.Fprintf(&b, "%s %s %s %s\n", h.Status, h.Path, h.PlanAddr(), h.Reason)
+		fmt.Fprintf(&b, "%s %s %s %s%s\n", h.Status, h.Path, h.PlanAddr(), h.Reason, h.SubNote())
 		// Same as CLI report: a pad describes an applied body. Skip and
 		// fail write nothing, so their Echo (if any) must not print.
 		if h.Status == apply.StatusOK {

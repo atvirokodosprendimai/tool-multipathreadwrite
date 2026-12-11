@@ -30,6 +30,18 @@ func hunksOf(t *testing.T, res map[string]any) []map[string]any {
 	return out
 }
 
+// #832: the plugin consumes the text report. Count bytes across all matches
+// on a line, even with an empty replacement, without revealing file contents.
+func TestAnMCPSubShowsHowFarEachLineShrank(t *testing.T) {
+	root := tree161(t, map[string]string{"a.txt": "λprivateλ\n"})
+	res := call(t, root, "mrw_write", map[string]any{"grep": "λ", "sub": ""})
+	text := firstText(t, res)
+	if res["isError"] == true || !strings.Contains(text, "ok a.txt 1 (line shrank by 4 bytes)") ||
+		strings.Contains(text, "private") || file161(t, root, "a.txt") != "private\n" {
+		t.Errorf("sub receipt: %v", res)
+	}
+}
+
 // ADR-164 Decision 2. mrw_write with grep+sub or ast_grep+rewrite and dry_run
 // shows each change in the text and in hunks[].before and after; a real write
 // and a hand-written plan's dry run show none; and under a ceiling that
