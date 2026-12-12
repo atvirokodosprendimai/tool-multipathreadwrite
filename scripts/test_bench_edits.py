@@ -102,6 +102,13 @@ def run_verdict(root, extra=(), **kw):
 
 
 class BenchEditsTest(unittest.TestCase):
+    def test_write_counts_use_the_effective_dry_run_value(self):
+        for flag in ("--dry-run=true", "-dry-run=1", "--n", "-n=t", "--dry-run=false --dry-run"):
+            self.assertEqual(counted(f"mrw write {flag} P", APPLIED)["landed"], 0, flag)
+        for flag in ("--dry-run=false", "-n=0", "--dry-run --dry-run=f", "--then --dry-run"):
+            self.assertTrue(edits.is_write(["write", *flag.split(), "P"]), flag)
+        self.assertTrue(edits.is_write(["write", "--", "--dry-run"]))
+
     def tmp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)

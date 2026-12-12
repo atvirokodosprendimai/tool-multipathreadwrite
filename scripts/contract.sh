@@ -12673,6 +12673,62 @@ mk380; out=$(printf '@@ u.txt 1-2 delete\n' | e380 write --no-check --json - 2>&
 { [ ! -s "$R380/u.txt" ] && grep -qE '"lines_after": 0$' <<<"$out"; } && ok "380 control: the unmarked file is left empty, lines_after 0" || bad "380 control delete-all: $out"
 rm -rf "$R380" "$WORK/r380.out"
 
+# 387. ADR-005 and ADR-057 require whole-file evidence even for a path
+# with no lines. A stat and a missed range must not enable an unlink or move.
+R387="$WORK/r387"; mkdir -p "$R387"
+e387() { env XDG_STATE_HOME="$WORK/s387" "$MRW" --root "$R387" "$@"; }
+: > "$R387/a"; : > "$R387/miss.txt"; : > "$R387/c"
+printf '@@ a - unlink\n@@ miss.txt - rename\nmoved\n@@ c - unlink\n' > "$WORK/plan387"
+e387 read --stat a > "$WORK/r387.out"; want 0 $? "387 stat an empty file"
+e387 read miss.txt:9 > "$WORK/r387.out" 2>&1; want 1 $? "387 a range misses the empty file"
+e387 read c > "$WORK/r387.out"; want 0 $? "387 read the valid sibling"
+out=$(e387 write --no-check "$WORK/plan387" 2>&1); want 1 $? "387 the two empty files still need reading"
+{ [ "$(grep -c 'has not been fully read' <<<"$out")" = 2 ] && [ -f "$R387/a" ] && [ -f "$R387/miss.txt" ] && [ -f "$R387/c" ] && [ ! -e "$R387/moved" ]; } \
+  && ok "387 neither empty path nor the valid sibling changed" || bad "387 empty path: $out"
+e387 read a miss.txt > "$WORK/r387.out"; want 0 $? "387 a whole read supplies the evidence"
+out=$(e387 write --no-check "$WORK/plan387" 2>&1); want 0 $? "387 the same plan succeeds"
+{ [ -f "$R387/moved" ] && [ ! -e "$R387/a" ] && [ ! -e "$R387/miss.txt" ] && [ ! -e "$R387/c" ]; } \
+  && ok "387 only the renamed file remains" || bad "387 pair: $out"
+
+# 388. ADR-039 and ADR-161: a fitting answer can be used as sent. A plan
+# stays executable beside a stale acknowledgement. An empty file needs a
+# quiet read. No answer promises more checkpoints than the store can hold.
+R388="$WORK/r388"; mkdir -p "$R388"
+if XDG_STATE_HOME="$WORK/s388" python3 - "$MRW" "$R388" <<'PY388'
+import json, re, subprocess, sys
+from pathlib import Path
+binary, root = sys.argv[1:]
+def call(tool, **args):
+    message = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="mrw_"+tool, arguments=args))
+    p = subprocess.run([binary, "--root", root, "mcp", "--enable"], input=json.dumps(message)+"\n",
+                       check=True, stdout=subprocess.PIPE, text=True, timeout=15)
+    return json.loads(p.stdout)["result"]
+def text(r):
+    return r["content"][0]["text"]
+Path(root, "empty").touch()
+plan = "@@ empty 0 insert-after\nz\n"
+plain = call("read", specs=["empty"])
+assert "quiet" in text(plain) and call("write", plan=plan, dry_run=True).get("isError")
+assert not call("read", specs=["empty"], quiet=True).get("isError")
+assert not call("write", plan=plan, dry_run=True).get("isError")
+
+Path(root, "a").write_text("hit\ngap\nskip\n"*513)
+large = call("read", specs=["a:/hit/"], max_lines=1026)
+assert large.get("isError") and "checkpoint" in text(large)
+page = text(call("read", specs=["a:/hit/"], max_lines=1024))
+ids = re.findall(r"-- ck ([a-f0-9]{16}) open lines (\d+)-(\d+) \(2 lines follow\)\n *\2\| hit\n *\3\| gap\n-- ck \1 close", page)
+assert len({i for i, _, _ in ids}) == 512 and all(int(b) == int(a)+1 for _, a, b in ids)
+ack = call("read", specs=["a"], stat=True, ack=[i for i, _, _ in ids])
+assert not ack.get("isError") and "matched no checkpoint" not in text(ack)
+r = call("read", specs=["a"], grep="^hit$", sub="done", ack=["unknown-id"])
+assert text(r).startswith("# -- ack:") and "unknown-id" in text(r) and "\n@@ a " in text(r)
+assert "note" not in json.loads(r["content"][1]["text"])
+assert not call("write", plan=text(r), dry_run=True).get("isError")
+PY388
+then ok "388 usable acks, explicit empty-file licensing and executable plan text"
+else bad "388 MCP read and write did not agree"
+fi
+
 # Nothing this run started may outlive it. Checked after the last row, so every
 # row is covered; §60 above proves an orphan is visible to this group check. A
 # killed process is a zombie until its adopter reaps it, and pgrep lists

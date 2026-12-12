@@ -1610,6 +1610,7 @@ Ranges print as "@@ 3-6", which is exactly the address a write plan takes.`,
 			if cmd.Bool("count") {
 				counts = map[string]int{}
 			}
+			started := seen.BeginRead(root)
 			observed, problems := read.Run(stdout, root, specs, read.Options{
 				Numbers:      !cmd.Bool("no-numbers"),
 				Stat:         cmd.Bool("stat"),
@@ -1684,21 +1685,19 @@ Ranges print as "@@ 3-6", which is exactly the address a write plan takes.`,
 						fmt.Fprintln(os.Stderr, line)
 					}
 				}
-			} else if err := seen.Record(root, recording); err != nil {
+			} else if cmd.Bool("quiet") {
+				// A quiet read exists to license the requested lines. If a
+				// record cannot fit, refuse before granting its siblings (#702).
+				if err := started.RecordQuiet(nil, recording); err != nil {
+					return exitWith(err)
+				}
+			} else if err := started.Record(recording); err != nil {
 				// ADR-166: a content read whose ledger cannot be written has
-				// served its answer; it records nothing new and says so, last,
-				// with the read's own exit. A --quiet read exists to record, so
-				// it still refuses (Decision 3).
-				if !statehint.About(err) || cmd.Bool("quiet") {
+				// served its answer and says nothing was recorded, last.
+				if !statehint.About(err) {
 					return exitWith(err)
 				}
 				defer fmt.Fprintln(os.Stderr, "mrw: nothing was recorded, so a write to these lines will be refused until a read can record them:", statehint.Hint(err))
-			} else if cmd.Bool("quiet") {
-				// #702: a --quiet read serves no line, so a licence the ledger
-				// could not keep is refused, not reported (ADR-166 Decision 3).
-				if err := seen.Unrecorded(root, recordedAs(true, observed)); err != nil {
-					return exitWith(err)
-				}
 			} else if shownIsOff {
 				// Said only for a licence the ledger kept. A newer mrw's ledger is
 				// left alone and has said so at startup; a name or a record the
@@ -2105,6 +2104,7 @@ held or went unchecked.`,
 				// is applied, as a read records what it printed; a partial plan
 				// (a path the walk refused) writes nothing, since a plan that
 				// leaves a site out must never exit 0.
+				started := seen.BeginRead(cmd.Root().String("root"))
 				var b *read.Built
 				var err error
 				if cmd.IsSet("rewrite") {
@@ -2128,7 +2128,7 @@ held or went unchecked.`,
 					// kept is what lets main name a state-directory failure (ADR-164).
 					return err
 				}
-				if err := seen.Record(cmd.Root().String("root"), b.Observed); err != nil {
+				if err := started.Record(b.Observed); err != nil {
 					return refuseErr(err)
 				}
 				src, name = bytes.NewReader(b.Plan), "--sub"

@@ -31,6 +31,15 @@ def percentile(values, percent):
     return ordered[max(0, math.ceil(percent * len(ordered) / 100) - 1)]
 
 
+def failed_sample(row):
+    """Keep legacy exit semantics unless the runner verified the intentional miss."""
+    if row.get("invalid") or row.get("valid") is False:
+        return True
+    if row.get("valid") is True and (row["workload"], row["size"]) == ("R3", "deep3000"):
+        return row["exit"] != 1
+    return row["exit"] != 0
+
+
 def summarize(samples):
     """Describe samples; only clean positive single-dimension cells get ratios."""
     if not samples:
@@ -58,7 +67,7 @@ def summarize(samples):
             rows = cells[key]
             wall = [s["wall_ns"] for s in rows]
             report = {"workload": workload, "binary": binary, "size": key[2], "n": len(rows),
-                      "failed": sum(s["exit"] != 0 or s.get("valid") is False for s in rows),
+                      "failed": sum(failed_sample(s) for s in rows),
                       "stdout_bytes": [min(s["stdout_bytes"] for s in rows), max(s["stdout_bytes"] for s in rows)],
                       "stderr_bytes": ([min(s["stderr_bytes"] for s in rows), max(s["stderr_bytes"] for s in rows)]
                                        if all("stderr_bytes" in s for s in rows) else None),

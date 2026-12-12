@@ -32,6 +32,23 @@ class NativeReport(unittest.TestCase):
         self.assertEqual(groups[1]["growth_vs_previous"], 0.2)
         self.assertEqual(groups[1]["n"], 2)
 
+    def test_a_zero_exit_with_wrong_bytes_gives_no_scaling_ratio(self):
+        for verdict in ({"invalid": "wrong bytes"}, {"valid": False},
+                        {"valid": False, "invalid": "wrong bytes"}):
+            with self.subTest(verdict=verdict):
+                rows = [sample(10, 10, workload="W2"), sample(1000, 40, workload="W2") | verdict]
+                current = observe.summarize(rows)[1]
+                self.assertEqual((current["failed"], current["p50_ns"]), (1, 40))
+                self.assertIsNone(current["p50_vs_smallest"])
+                self.assertIsNone(current["growth_vs_previous"])
+
+    def test_only_a_verified_deep_tree_miss_accepts_exit_one(self):
+        rows = [sample("deep3000", 10, 1, workload="R3") | {"valid": True},
+                sample("deep3000", 11, 1, workload="R3"),
+                sample("deep3000", 12, 1, workload="R3") | {"valid": False}]
+        self.assertEqual(observe.summarize(rows)[0]["failed"], 2)
+        self.assertEqual(observe.summarize([sample(10, 10, 1) | {"valid": True}])[0]["failed"], 1)
+
     def test_failures_remain_in_distribution_but_not_scaling_claims(self):
         groups = observe.summarize([sample(1, 10), sample(10, 100, 3)])
         self.assertEqual(groups[1]["failed"], 1)

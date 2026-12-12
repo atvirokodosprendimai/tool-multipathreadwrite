@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, localcontext
 from pathlib import Path
 
-from bench_mechanism import result_text
+from bench_mechanism import result_text, write_dry_run
 
 ARMS = ("a", "m", "n")
 ARM_CONFIGS = {"a": ["A"], "m": ["B"], "n": ["B"]}
@@ -346,14 +346,12 @@ def token_mention(command):
 
 
 def dry_flag(command):
-    """Whether the invocation carries --dry-run as a word of its own: the heredoc's text and a producer's arguments are not flags."""
+    """Only flags of the final command count. A producer and the heredoc body supply data."""
     head = command_head(command).strip()
     cd = CD.match(head)
     last = split_pipes(head[cd.end():] if cd else head)[-1]
     tokens = words(last)
-    if tokens is None:
-        return re.search(r"(?<![\w-])--dry-run(?![\w-])", last) is not None
-    return "--dry-run" in tokens
+    return bool(tokens and "write" in tokens and write_dry_run(tokens[tokens.index("write") + 1:]))
 
 
 def classify_command(command):

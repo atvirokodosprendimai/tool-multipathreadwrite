@@ -32,17 +32,18 @@ func exitOf(err error) error {
 // the count on stderr, and the planned lines recorded as read.
 func subRead(cmd *cli.Command, pattern string, excludes, posArgs []string) error {
 	root := cmd.Root().String("root")
+	started := seen.BeginRead(root)
 	b, err := read.BuildSub(root, posArgs, pattern, cmd.String("sub"), excludes, cmd.Bool("no-ignore"), os.Stderr)
 	if err != nil {
 		return exitOf(err)
 	}
-	return servePlan(root, b)
+	return servePlan(started, b)
 }
 
 // servePlan prints a built plan on stdout and nothing else, the count on
 // stderr, and records the planned lines as read: the tail of every read that
 // makes a plan (--sub, --rewrite).
-func servePlan(root string, b *read.Built) error {
+func servePlan(started seen.Read, b *read.Built) error {
 	out := bufio.NewWriter(os.Stdout)
 	_, _ = out.Write(b.Plan) // a failed write surfaces at Flush
 	// The plan reaches the caller BEFORE anything is recorded (ADR-088).
@@ -55,7 +56,7 @@ func servePlan(root string, b *read.Built) error {
 	}
 	if toNullDevice(os.Stdout) {
 		fmt.Fprintln(os.Stderr, "mrw: the answer went to the null device, so nothing was recorded: a write to these lines needs a read whose answer you see (ADR-133); read again without redirecting, or license lines you already know with `mrw read --quiet SPEC`")
-	} else if err := seen.Record(root, b.Observed); err != nil {
+	} else if err := started.Record(b.Observed); err != nil {
 		return exitWith(err)
 	}
 	if b.Problems > 0 {

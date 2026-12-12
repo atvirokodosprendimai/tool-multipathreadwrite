@@ -564,6 +564,13 @@ func apply(root string, in []Input, opt Options) (Result, error) {
 		}
 		if _, seen := byPath[p]; !seen {
 			order = append(order, p)
+			// Generated plans group their hunks by file. Reserve this run
+			// once rather than repeatedly copying its bodies and metadata.
+			next := n + 1
+			for next < len(in) && in[next].Path == i.Path {
+				next++
+			}
+			byPath[p] = make([]hunk, 0, next-n)
 		}
 		body := i.Body
 		if c, ok := copies[n]; ok {
@@ -583,7 +590,7 @@ func apply(root string, in []Input, opt Options) (Result, error) {
 		// are reported alongside the rest so the receipt names every file the
 		// run was about to touch, not only the survivors.
 		failed  []FileResult
-		results = map[int]HunkResult{}
+		results = make(map[int]HunkResult, len(in))
 	)
 
 	// reportAddressed fills res.Files with every file the plan addressed, in
@@ -950,6 +957,9 @@ func apply(root string, in []Input, opt Options) (Result, error) {
 		}
 	}
 
+	if len(in) > 0 {
+		res.Hunks = make([]HunkResult, 0, len(in))
+	}
 	for n, i := range in {
 		r, ok := results[n]
 		if !ok {

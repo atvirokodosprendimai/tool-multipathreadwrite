@@ -58,7 +58,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 export XDG_STATE_HOME="$SCRATCH/state"
 # ADR-218: pinned so every run measures under one read environment, whatever the caller has set.
-export MRW_SHOWN=on
+export MRW_SHOWN=on MRW_MAX_COLS=0
 mkdir -p "$XDG_STATE_HOME"
 if [ -n "${MRW:-}" ]; then
   MRW=$(cd "$(dirname "$MRW")" && pwd)/$(basename "$MRW")
@@ -154,9 +154,9 @@ measure() {
     whole=$(( whole + $(wc -c < "$f") ))
   done
 
-  local ranged out
-  out=$("$MRW" read "${specs[@]}")
-  ranged=$("$MRW" read "${specs[@]}" | wc -c | tr -d ' ')
+  local ranged
+  "$MRW" read "${specs[@]}" > "$SCRATCH/ranged"
+  ranged=$(wc -c < "$SCRATCH/ranged" | tr -d ' ')
 
   # ONE SPAN PER SITE, or the arithmetic below is about something else. A start
   # pattern serves every line it matches, so a spec written for one function
@@ -165,7 +165,7 @@ measure() {
   # the script went on counting 2 sites for 3 spans. Found by the Codex review
   # of #657. A spec that drifts now stops the run instead of bending a ratio.
   local spans
-  spans=$(printf '%s\n' "$out" | grep -c '^@@ ') || true
+  spans=$(awk '/^@@ / { n++ } END { print n+0 }' "$SCRATCH/ranged")
   [ "$spans" = "${#specs[@]}" ] || {
     echo "measure.sh: $label: ${#specs[@]} spec(s) served $spans span(s); a start pattern matches more than one line, or none." >&2
     exit 2
@@ -188,9 +188,7 @@ measure() {
       '@@ '*)  a=${ln#'@@ '}; b=${a#*-}; a=${a%%-*}
                [ -n "$cur" ] && windowed=$(( windowed + $(sed -n "${a},${b}p" "$cur" | wc -c) )) ;;
     esac
-  done <<EOF
-$out
-EOF
+  done < "$SCRATCH/ranged"
 
   local nsites=${#specs[@]} nfiles=${#files[@]}
   # Two Read strategies, two call counts. Reading files WHOLE needs no search —
@@ -243,27 +241,52 @@ EOF
 # ast-grep is a second arm when the binary is on PATH. Missing is skipped, not
 # a failed measurement. A hang is killed at 2s (ADR-058); this arm does not
 # wait it out.
+check_sites() {
+  LC_ALL=C awk -v pattern="$2" '
+    /^==> / { path = substr($0, 5); sub(/  [0-9]+L  [0-9]+B  sha [0-9a-f]+$/, "", path) }
+    /^ *[0-9]+[|] / {
+      line = $0 + 0
+      sub(/^ *[0-9]+[|] /, "")
+      if ($0 ~ pattern) print path ":" line ":" $0
+    }' "$1" | LC_ALL=C sort > "$SCRATCH/actual"
+  if ! cmp -s "$SCRATCH/expected" "$SCRATCH/actual"; then
+    echo "measure.sh: search and mrw returned different matching sites" >&2
+    exit 2
+  fi
+}
+
 measure_find() {
   local pattern=$1
-  local GOFILES=()
-  while IFS= read -r f; do GOFILES+=("$f"); done < <(git ls-files '*.go')
-  if [ ${#GOFILES[@]} -eq 0 ]; then
-    echo "F skipped: no git-tracked Go files" >&2
-    return
-  fi
-
-  local search_out search_cmd search_bytes=0
+  local search_cmd search_bytes status=0
   if command -v rg >/dev/null 2>&1; then
     search_cmd="rg"
-    # rg exits 1 on no matches; that is a result, not a script failure.
-    search_out=$(rg -n --color never --no-heading -- "$pattern" "${GOFILES[@]}") || true
+    rg --no-config -nH --color never --no-heading -- "$pattern" "${GOFILES[@]}" > "$SCRATCH/search" || status=$?
   else
     search_cmd="grep"
-    search_out=$(grep -nH -- "$pattern" "${GOFILES[@]}") || true
+    grep -nH -- "$pattern" "${GOFILES[@]}" > "$SCRATCH/search" || status=$?
   fi
-  if [ -n "$search_out" ]; then
-    search_bytes=$(printf '%s\n' "$search_out" | wc -c | tr -d ' ')
+  if [ "$status" -gt 1 ]; then
+    echo "measure.sh: $search_cmd failed (exit $status), no comparison" >&2
+    exit "$status"
   fi
+  search_bytes=$(wc -c < "$SCRATCH/search" | tr -d ' ')
+  local read_status=0
+  "$MRW" read --grep "$pattern" -- "${GOFILES[@]}" > "$SCRATCH/found" 2> "$SCRATCH/errors" || read_status=$?
+  cat "$SCRATCH/errors" >&2
+  if [ "$status" -eq 1 ] && [ "$search_bytes" -eq 0 ] && [ "$read_status" -eq 1 ] &&
+      grep -q '^mrw: no match:' "$SCRATCH/errors"; then
+    echo "F skipped: neither arm found any site" >&2
+    return
+  fi
+  if [ "$status" -ne 0 ] || [ "$read_status" -ne 0 ] || [ "$search_bytes" -eq 0 ]; then
+    echo "measure.sh: no comparable search results ($search_cmd $status, mrw $read_status)" >&2
+    exit 2
+  fi
+
+  # Compare file, line number and content. Ignore the extra line mrw serves
+  # after a hit. Equal counts alone would miss a different set of sites.
+  LC_ALL=C sort "$SCRATCH/search" > "$SCRATCH/expected"
+  check_sites "$SCRATCH/found" "$pattern"
 
   local windowed=0 nsites=0 files=() ln file rest line
   while IFS= read -r ln; do
@@ -274,9 +297,7 @@ measure_find() {
     nsites=$((nsites + 1))
     case " ${files[*]-} " in *" $file "*) ;; *) files+=("$file") ;; esac
     windowed=$(( windowed + $(sed -n "${line}p" "$file" | wc -c) ))
-  done <<EOF
-$search_out
-EOF
+  done < "$SCRATCH/search"
 
   local whole=0 f
   if [ ${#files[@]} -gt 0 ]; then
@@ -286,7 +307,7 @@ EOF
   fi
 
   local ranged
-  ranged=$("$MRW" read --grep "$pattern" -- "${GOFILES[@]}" | wc -c | tr -d ' ')
+  ranged=$(wc -c < "$SCRATCH/found" | tr -d ' ')
 
   local nfiles=${#files[@]}
   local wholecalls=$(( nfiles + nsites ))
@@ -311,7 +332,9 @@ EOF
 
   if command -v ast-grep >/dev/null 2>&1; then
     local ast_ranged
-    ast_ranged=$("$MRW" read --ast-grep 'package $P' -- "${GOFILES[@]}" | wc -c | tr -d ' ')
+    "$MRW" read --ast-grep "package \$P" -- "${GOFILES[@]}" > "$SCRATCH/ast"
+    check_sites "$SCRATCH/ast" "$pattern"
+    ast_ranged=$(wc -c < "$SCRATCH/ast" | tr -d ' ')
     printf '  %-38s %10s %10s   %s\n' "bytes, --ast-grep package \$P" \
       "$search_plus" "$ast_ranged" "$(ratio "$search_plus" "$ast_ranged") input"
   else
@@ -364,11 +387,14 @@ measure "C. One site, whole small file needed (mrw loses)" \
 # line, and mrw adds a header per file and a number per line, so it is paying
 # overhead on the smallest possible payload. The calls column is the whole
 # point — M reads plus N edits, versus 2, for any N.
-mapfile -t GOFILES < <(git ls-files '*.go') 2>/dev/null || {
-  # bash 3.2 — still the default /bin/bash on macOS — has no mapfile.
-  GOFILES=()
-  while IFS= read -r f; do GOFILES+=("$f"); done < <(git ls-files '*.go')
-}
+# A process substitution would hide a failed git behind a successful read.
+git ls-files -z '*.go' > "$SCRATCH/go-files"
+GOFILES=()
+while IFS= read -r -d '' f; do GOFILES+=("$f"); done < "$SCRATCH/go-files"
+if [ ${#GOFILES[@]} -eq 0 ]; then
+  echo "measure.sh: no git-tracked Go files to measure" >&2
+  exit 2
+fi
 DSPECS=()
 for f in "${GOFILES[@]}"; do DSPECS+=("$f:/^package /"); done
 measure "D. One site in every Go file — the shape mrw is for" "${DSPECS[@]}"

@@ -436,6 +436,15 @@ PINNED = (0.4405, 0.9928, 0)
 
 
 class Exposure(unittest.TestCase):
+    def test_text_refusals_use_the_same_dry_run_flag_as_json(self):
+        for flags, kind in (
+            ("--dry-run=true", "dry_run"), ("--dry-run=1", "dry_run"), ("-n", "dry_run"),
+            ("--n=TRUE", "dry_run"), ("-dry-run=T", "dry_run"), ("--dry-run=false --dry-run", "dry_run"),
+            ("--dry-run=false", "lone"), ("--dry-run --dry-run=0", "lone"), ("-n=False", "lone"),
+            ("-- --dry-run", "lone"), ("--grep x --sub --dry-run", "lone"),
+        ):
+            self.assertEqual(stage9.refusals_of(f"mrw write {flags} -", REFUSED)[1], kind, flags)
+
     def test_in_n_it_is_a_line_in_the_kept_log(self):
         w = World(self)
         w.arm("n", {"follow-on-00": dict(log=2), "follow-on-01": {}, "follow-on-02": dict(log=1)})

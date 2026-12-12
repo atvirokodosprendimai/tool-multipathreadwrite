@@ -71,10 +71,8 @@ func TestTheLedgerCanBeWrittenUnderTheWriteLock(t *testing.T) {
 	}
 }
 
-// Review of #233. save empties the ledger and rewrites it, so a Load taken
-// while another writer saves can find it half-written or empty, and a Load that
-// finds no header discards the ledger: that writer was refused "has not been
-// read" for a file it had read. Snapshot loads under the ledger's own lock.
+// A snapshot must retain every original entry across concurrent rewrites (#233).
+// ADR-105 also makes saves atomic, so a missing lock needs a separate check.
 func TestASnapshotNeverSeesAHalfSavedLedger(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
@@ -85,30 +83,33 @@ func TestASnapshotNeverSeesAHalfSavedLedger(t *testing.T) {
 	if err := Record(root, base); err != nil {
 		t.Fatal(err)
 	}
-	// The writer is stopped AND waited for before the temp directories are
-	// removed: one still writing into them makes the cleanup fail (review of #233).
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	defer func() { close(stop); wg.Wait() }()
-	go func() {
-		defer wg.Done()
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
+	// Bound the number of synced writes. Each batch ends with a read that
+	// must see that batch's update, even if the writer never got scheduled earlier.
+	var writes sync.WaitGroup
+	defer writes.Wait()
+	for batch := range 200 {
+		sha := fmt.Sprint(batch)
+		writes.Go(func() {
+			if err := Record(root, map[string]Observation{"g.go": {SHA: sha}}); err != nil {
+				t.Errorf("rewrite %d: %v", batch, err)
 			}
-			_ = Record(root, map[string]Observation{"g.go": {SHA: fmt.Sprint(i)}})
-		}
-	}()
-	for i := 0; i < 2000; i++ {
-		l, err := Snapshot(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(l) < 200 {
-			t.Fatalf("snapshot %d saw %d entries of at least 200: a ledger caught mid-save", i, len(l))
+		})
+		for i := range 10 {
+			if i == 9 {
+				writes.Wait()
+			}
+			l, err := Snapshot(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, entry := range base {
+				if l[path].SHA != entry.SHA {
+					t.Fatalf("snapshot %d/%d lost %s", batch, i, path)
+				}
+			}
+			if i == 9 && l["g.go"].SHA != sha {
+				t.Fatalf("snapshot after rewrite %d has g.go at %q", batch, l["g.go"].SHA)
+			}
 		}
 	}
 }

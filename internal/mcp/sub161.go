@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/plan"
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/read"
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/seen"
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/statehint"
@@ -185,7 +187,7 @@ func (a readArgs) quietRefusal() string {
 // none of the lines it licenses; the plan carries the file's sha, so it applies
 // to that version or to none. A plan that does not fit one answer is refused
 // whole, with nothing recorded, since half a plan is a partial edit.
-func readPlan(root string, a readArgs) (callToolResult, *rpcError) {
+func readPlan(root string, a readArgs, batch *ackBatch) (callToolResult, *rpcError) {
 	var diag bytes.Buffer
 	var b *read.Built
 	var err error
@@ -222,10 +224,32 @@ func readPlan(root string, a readArgs) (callToolResult, *rpcError) {
 		return errorResult(fmt.Sprintf("that plan is %d bytes encoded, over the %d-byte limit of one answer, and half a plan is a partial edit: it was not returned and nothing was licensed. "+
 			"Apply it in one call with mrw_write (grep and sub, or ast_grep and rewrite), or narrow specs and exclude", n, ceiling())), nil
 	}
-	if err := seen.Record(root, b.Observed); err != nil {
-		return callToolResult{}, &rpcError{Code: codeInternal, Message: "recording the planned lines: " + statehint.Hint(err).Error()}
+	// The first text block is executable plan text. A native comment
+	// keeps the advisory at the top without changing the receipt's note
+	// (reserved for unanchored hunks by ADR-203). An id can hold newlines.
+	if callAckNote != "" {
+		limit := min(ceiling(), plan.MaxLineBytes)
+		callAckNote = planComment(callAckNote, limit)
+		callAckNoteShort = planComment(callAckNoteShort, limit)
+		if callAckNote == "" {
+			callAckNote = callAckNoteShort
+		}
 	}
+	batch.planned, batch.extra = true, b.Observed
 	return res, nil
+}
+
+// A custom result ceiling can exceed the parser's line limit. Check
+// before quoting a huge id, then check the escaped line with its newline.
+func planComment(s string, limit int) string {
+	if s == "" || len(s) >= limit {
+		return ""
+	}
+	q := strconv.Quote(s)
+	if len(q) >= limit {
+		return ""
+	}
+	return "# " + q[1:len(q)-1]
 }
 
 // planSource builds the plan an mrw_write with grep and sub, or ast_grep and
@@ -247,6 +271,7 @@ func planSource(root string, a writeArgs) ([]byte, string) {
 	if err := read.CheckExclude(a.Exclude); err != nil {
 		return nil, "exclude " + err.Error()
 	}
+	started := seen.BeginRead(root)
 	var diag bytes.Buffer
 	var b *read.Built
 	var err error
@@ -261,7 +286,7 @@ func planSource(root string, a writeArgs) ([]byte, string) {
 	if b.Problems > 0 {
 		return nil, refusalText(fmt.Errorf("incomplete: %d path(s) or range(s) could not be served, so nothing was written", b.Problems), &diag)
 	}
-	if err := seen.Record(root, b.Observed); err != nil {
+	if err := started.Record(b.Observed); err != nil {
 		return nil, hintedText("recording the planned lines: "+err.Error(), "recording the planned lines: "+statehint.Hint(err).Error())
 	}
 	return b.Plan, ""

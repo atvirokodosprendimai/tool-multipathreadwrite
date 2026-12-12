@@ -2,38 +2,85 @@ package seen
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
 )
 
-// Review of #740, P2. Unrecorded asked the held record about every line of every
-// span of the read, each ask scanning the record's spans from the start: 100,000
-// two-line spans made about 10 billion comparisons for a record that fits. It is
-// one sweep now.
-func TestCheckingAHundredThousandSpansIsLinear(t *testing.T) {
+func sparseRecord(n int) map[string]Observation {
+	spans := make([][2]int, n)
+	for i := range spans {
+		spans[i] = [2]int{3*i + 1, 3*i + 2}
+	}
+	return map[string]Observation{"f.txt": {SHA: strings.Repeat("a", 64), Spans: spans}}
+}
+
+func TestUnrecordedChecksThroughTheLastOfTwoHundredThousandSpans(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
-	sha := strings.Repeat("a", 64)
-	spans := make([][2]int, 0, 200000)
-	for i := 0; i < 200000; i++ {
-		spans = append(spans, [2]int{3*i + 1, 3*i + 2})
-	}
-	obs := map[string]Observation{"f.txt": {SHA: sha, Spans: spans}}
+	obs := sparseRecord(200000)
 	if err := Record(root, obs); err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	start := time.Now()
-	go func() { done <- Unrecorded(root, obs) }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("a record that fits was refused: %v", err)
+	if err := Unrecorded(root, obs); err != nil {
+		t.Fatalf("a record that fits was refused: %v", err)
+	}
+	o := obs["f.txt"]
+	o.Spans[len(o.Spans)-1][1]++ // the final line was never licensed
+	var omitted *OmittedError
+	if err := Unrecorded(root, obs); !errors.As(err, &omitted) {
+		t.Fatalf("missed the uncovered tail: %v", err)
+	}
+}
+
+func TestCheckingAnOrderedRecordDoesNotAllocatePerSpan(t *testing.T) {
+	o := sparseRecord(2000)["f.txt"]
+	want := int64(len(fmt.Sprintf("%s  %s  f.txt\n", o.SHA, formatSpans(o))))
+	allocs := testing.AllocsPerRun(3, func() {
+		if recordSize("f.txt", o) != want || !covers(o, o) {
+			t.Fatal("wrong size or coverage")
 		}
-		t.Logf("checked in %v", time.Since(start))
-	case <-time.After(time.Second):
-		t.Fatal("Unrecorded took more than 1s for 200,000 spans: it is not linear")
+	})
+	if allocs > 2 {
+		t.Fatalf("%.0f allocations checking 2000 ordered spans", allocs)
+	}
+}
+
+func TestSpanEncodingAndSize(t *testing.T) {
+	for _, tc := range []struct {
+		o    Observation
+		want string
+	}{
+		{Observation{}, "-"},
+		{Observation{Spans: [][2]int{}}, ""},
+		{Observation{Spans: [][2]int{{1, 2}, {123, 456}}}, "1-2,123-456"},
+		{Observation{Written: true}, "w"},
+		{Observation{Written: true, Spans: [][2]int{}}, "w|"},
+		{Observation{Written: true, Shown: [][2]int{{4, 6}, {8, 10}}, Spans: [][2]int{{2, 15}}}, "w4-6,8-10|2-15"},
+	} {
+		tc.o.SHA = "sha"
+		if got := formatSpans(tc.o); got != tc.want {
+			t.Errorf("encoded %q, want %q", got, tc.want)
+		}
+		if got, want := recordSize("ą b", tc.o), int64(len("sha  "+tc.want+"  ą b\n")); got != want {
+			t.Errorf("size of %q = %d, want %d", tc.want, got, want)
+		}
+	}
+}
+
+// #740. A scan from the start for every line made the largest case quadratic.
+// Keep disk I/O, parsing and the race detector out of the scaling measurement.
+func BenchmarkSparseCoverage(b *testing.B) {
+	for _, n := range []int{2000, 20000, 200000} {
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			o := sparseRecord(n)["f.txt"]
+			b.ReportAllocs()
+			for b.Loop() {
+				if !covers(o, o) {
+					b.Fatal("not covered")
+				}
+			}
+		})
 	}
 }
 

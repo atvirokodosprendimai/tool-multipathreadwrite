@@ -9,14 +9,11 @@ import (
 	"testing"
 )
 
-// subRun builds mrw once for a test and returns a runner over one root and one
-// state directory: stdout, stderr and the exit code, never through a pipe.
+// subRun gives each runner a fresh root and state directory. It returns stdout,
+// stderr and the exit code, never through a pipe.
 func subRun(t *testing.T) (root string, run func(stdin string, args ...string) (string, string, int)) {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "mrw.exe") // .exe: Windows exec will not launch an extensionless file
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
-	}
+	bin := buildMrw(t)
 	root, state := t.TempDir(), t.TempDir()
 	return root, func(stdin string, args ...string) (string, string, int) {
 		c := exec.Command(bin, append([]string{"--root", root}, args...)...)

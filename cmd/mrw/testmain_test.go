@@ -1,9 +1,26 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 )
+
+// Share only the executable. Every runner keeps its own checkout and ledger.
+var testCLI func() (string, error)
+
+func buildMrw(t *testing.T) string {
+	t.Helper()
+	bin, err := testCLI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
 
 // TestMain isolates the whole package from the user's real state directory.
 // Every in-process run passes the root command's Before hook, which asks
@@ -20,6 +37,17 @@ func TestMain(m *testing.M) {
 	// ADR-218: a developer's own MRW_SHOWN=off, which a host sets for a session,
 	// would make every read here licence-only. The tests that mean it set it.
 	os.Unsetenv("MRW_SHOWN")
+	// Build on first use. A t.TempDir here would disappear after the first caller.
+	testCLI = sync.OnceValues(func() (string, error) {
+		bin := filepath.Join(base, "bin", "mrw")
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+			return "", fmt.Errorf("go build: %w\n%s", err, out)
+		}
+		return bin, nil
+	})
 	code := m.Run()
 	os.RemoveAll(base)
 	os.Exit(code)

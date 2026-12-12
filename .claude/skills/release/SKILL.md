@@ -27,6 +27,9 @@ squash. Everything below is the order that satisfies both without a second tag.
 
 ## 1. Gates on the MERGED tree, stand-alone, never piped
 
+For a performance claim, use the [project testing skill](../mrw-testing/SKILL.md)
+to check the measured work and report the scope of the comparison.
+
 Every gate in `AGENTS.md` §Build and check, each on its own, exit code read directly:
 
 ```sh

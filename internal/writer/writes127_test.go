@@ -2,7 +2,6 @@ package writer
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/apply"
-	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/seen"
 )
 
 // ADR-127. Every write that lands moves the checkout's write counter, under
@@ -53,47 +51,66 @@ func TestAWriteThatLandsDuringTheCheckIsCounted(t *testing.T) {
 		t.Skip("the check is a POSIX shell line")
 	}
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	gate := t.TempDir()
-	started, release := filepath.Join(gate, "started"), filepath.Join(gate, "go")
-	root := flowTree(t, fmt.Sprintf(`{"check":"touch %s; i=0; while [ ! -e %s ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done"}`, started, release))
-	if err := os.WriteFile(filepath.Join(root, "other.txt"), []byte("o\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := seen.Record(root, map[string]seen.Observation{"other.txt": {SHA: seen.SHA([]byte("o\n"))}}); err != nil {
-		t.Fatal(err)
-	}
-
 	verify := func(other bool) Verified {
 		t.Helper()
-		_ = os.Remove(started)
-		_ = os.Remove(release)
+		// A landed write consumes the showing for the old version (ADR-203).
+		// The control must land a real edit and run its own check too.
+		root := flowTree(t, `{"check":"touch started && while [ ! -e go ]; do sleep 0.02; done"}`)
 		p, err := Prepare(Request{Root: root, In: goEdit, Check: CheckDemand})
 		if err != nil {
 			t.Fatal(err)
 		}
 		l, err := p.Land()
-		if err != nil || l.Err != nil {
-			t.Fatalf("land: %v %v", err, l.Err)
-		}
-		done := make(chan Verified, 1)
-		go func() { done <- l.Verify(context.Background()) }()
-		for i := 0; i < 200; i++ {
-			if _, err := os.Stat(started); err == nil {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if other {
-			if _, err := Apply(root, []apply.Input{{Path: "other.txt", Start: 1, End: 1, Op: "replace", Body: []string{"changed"}, Lines: -1}}, apply.Options{Force: true}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := os.WriteFile(release, nil, 0o644); err != nil {
+		if err != nil {
 			t.Fatal(err)
 		}
-		return <-done
+		if l.Err != nil || !l.Res.Applied {
+			t.Fatalf("other=%t: did not land: %v %+v", other, l.Err, l.Res.Hunks)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		var v Verified
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			v = l.Verify(ctx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			if _, err := os.Stat(filepath.Join(root, "started")); err == nil {
+				break
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			select {
+			case <-done:
+				t.Fatalf("other=%t: check finished before signalling: %+v", other, v)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-tick.C:
+			}
+		}
+		if other {
+			res, err := Apply(root, []apply.Input{{Path: "other.txt", Op: "create", Body: []string{"changed"}, Lines: -1}}, apply.Options{})
+			if err != nil || !res.Applied {
+				t.Fatalf("second write did not land: %v %+v", err, res.Hunks)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, "go"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if v.CheckErr != nil || v.Check == nil || !v.Check.Ran || !v.Check.OK() {
+			t.Fatalf("other=%t: check did not pass: %v %+v", other, v.CheckErr, v.Check)
+		}
+		return v
 	}
-	if v := verify(true); v.Check == nil || !v.Check.Ran || v.DriftWriters != 1 {
+	if v := verify(true); v.DriftWriters != 1 {
 		t.Errorf("a write landed during the check was not counted: %+v", v)
 	}
 	if v := verify(false); v.DriftWriters != 0 {

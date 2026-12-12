@@ -1,4 +1,5 @@
 """ADR-193's counting script and decision rule (Decisions 4 and 5), frozen before the first counted call.
+Use the script and helper hashes in RESULTS.md to replay that run. Subsequent counts recognize valued dry-run flags and -n.
 
   bench_edits.py count --receipts DIR --transcripts DIR [--configs B,S]
   bench_edits.py verdict --receipts DIR --counts FILE [--transcripts DIR]
@@ -19,7 +20,7 @@ import re
 import sys
 from pathlib import Path
 
-from bench_mechanism import mrw_calls, result_text
+from bench_mechanism import mrw_calls, result_text, write_dry_run
 
 INSTANCES = [
     "pytest-dev__pytest-5631", "django__django-16642", "sphinx-doc__sphinx-8265", "scikit-learn__scikit-learn-25747",
@@ -56,7 +57,7 @@ def is_write(args):
             i += 1
         else:
             break
-    return i < len(args) and args[i] == "write" and "--dry-run" not in args[i + 1:]
+    return i < len(args) and args[i] == "write" and not write_dry_run(args[i + 1:])
 
 
 def is_search_replace(args):

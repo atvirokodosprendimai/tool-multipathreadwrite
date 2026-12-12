@@ -9,5 +9,5 @@ func readCapped(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readCappedFile(f, fi)
+	return readCappedFile(f, fi, nil)
 }

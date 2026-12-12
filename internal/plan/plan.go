@@ -176,6 +176,9 @@ type Hunk struct {
 // into the file (ADR-070).
 var bodyCountLine = regexp.MustCompile(`^\s*body=`)
 
+// MaxLineBytes is the scanner's limit on one native plan line, including its newline.
+const MaxLineBytes = 16 * 1024 * 1024
+
 // Parse reads a plan document. It returns every syntax error it found rather
 // than the first, because a caller that has to re-emit the plan should learn
 // about all of its mistakes in one round trip.
@@ -218,7 +221,7 @@ func Parse(r io.Reader) ([]Hunk, error) {
 	}
 
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), MaxLineBytes)
 	for n := 1; sc.Scan(); n++ {
 		line := sc.Text()
 		// Strip a UTF-8 BOM before deciding whether this line is a HEADER, on

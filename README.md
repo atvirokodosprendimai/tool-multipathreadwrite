@@ -97,7 +97,7 @@ Two other ways in:
   tap's formula is generated and pushed by CI from the release's four archives and their checksums
   (ADR-172), so it serves the published binary; `release-smoke-brew.yml`, run by hand after a release,
   installs from the tap and checks the binary against `SHA256SUMS.txt`.
-- **`go install`** (Go 1.27.4 or newer, `go.mod`):
+- **`go install`** (Go 1.27.5 or newer, `go.mod`):
   `go install github.com/atvirokodosprendimai/tool-multipathreadwrite/cmd/mrw@latest`, or `@<tag>`, or
   `@<commit>`. That build is compiled by your Go and carries no release stamp: `mrw version` reports
   the module version Go recorded for it, the tag or a pseudo-version ending in the commit
@@ -167,7 +167,7 @@ would allow every write ([docs/agents.md](docs/agents.md) §7, ADR-168, ADR-174)
 
 ### From source
 
-Go 1.27.4 or newer (`go.mod`). One dependency, no cgo:
+Go 1.27.5 or newer (`go.mod`). One dependency, no cgo:
 
 ```sh
 go build -o bin/mrw ./cmd/mrw          # Linux, macOS
@@ -579,6 +579,15 @@ Without `--root`, the server uses `CLAUDE_PROJECT_DIR` when the host sets it,
 else its working directory. A silent fallback to `/` or `$HOME` is refused
 (exit 2). An explicit `--root` is always honoured, including `--root /`.
 
+An ordinary read of an empty file has no numbered lines to acknowledge.
+To edit it, call `mrw_read` with `{ "specs": ["empty.txt"], "quiet": true }`
+first. A quiet read licenses the requested content without showing it.
+
+The pending store holds 512 checkpoints. A read that needs more room than is
+available returns a page, an index or a refusal asking for a smaller read.
+When `mrw_read` returns a plan, warnings about unrecognized acknowledgments
+appear in a leading `#` comment when they fit. The plan text can go straight to `mrw_write`.
+
 An answer is bounded at 200,000 characters of encoded result. Set it with
 `mrw mcp --max-result-chars N` or `MRW_MAX_RESULT_CHARS`. The flag beats the
 variable; `0` means zero. A ceiling too small to report a write refuses the
@@ -659,7 +668,7 @@ mrw supports [opencode](https://opencode.ai) through a plugin in this repository
 
 | tool | runs | arguments |
 |---|---|---|
-| `mrw_read` | `mrw mcp`'s `mrw_read` | `specs`, `grep`, `astGrep`, `exclude`, `after`, `ack`, `maxLines`, `maxCols`, `count`, `stat`, `ifChanged`, `filesFrom`, `root` |
+| `mrw_read` | `mrw mcp`'s `mrw_read` | `specs`, `grep`, `astGrep`, `exclude`, `after`, `ack`, `maxLines`, `maxCols`, `count`, `quiet`, `stat`, `ifChanged`, `filesFrom`, `root` |
 | `mrw_write` | `mrw mcp`'s `mrw_write` | `plan`, `ack`, `dryRun`, `check`, `then`, `format`, `echoPad`, `strictBalance`. In place of `plan`, omit `format` and use `grep` with `sub`, or `astGrep` with `rewrite` (requires ast-grep on PATH). Give `paths` to scope either walk. Omitted or empty paths search the whole checkout. |
 | `mrw_check` | `mrw check` | `paths` |
 | `mrw_stats` | `mrw stats` | `json` |
@@ -677,8 +686,10 @@ To make the same change at many sites, give `mrw_write` the search and its repla
 **Read and write go through the MCP engine, because opencode cuts long output.** It
 truncates a tool's result at 2,000 lines or 50 KiB, and a CLI read has licensed
 every line it served by then, so the hidden tail would be writable unseen. Over
-`mrw mcp`, a read is a page under that limit, bracketed in `-- ck` checkpoints,
-and licenses nothing until acknowledged. Send an id in `ack` only when both of its
+the plugin's `mrw mcp` connection, a read page fits both limits including the
+checkpoint markers and continuation. A numbered line is licensed only when
+acknowledged. Use `quiet: true` to license known content, including an empty
+file, without requesting any numbered lines. Send an id in `ack` only when both of its
 markers and all its lines arrived; a cut page loses its tail's close markers, and
 those runs stay unwritable (see [MCP](#mcp)). `mrw_write` runs a check only with
 `check: true`, as `mrw write` does only with `--check`, and `mrw_check` runs it on
