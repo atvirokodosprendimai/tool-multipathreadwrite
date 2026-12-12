@@ -659,8 +659,10 @@ func parseSpans(s string) [][2]int {
 	if s == "-" {
 		return nil
 	}
-	out := [][2]int{}
-	for _, part := range strings.Split(s, ",") {
+	// Each encoded run uses at least "1-1" and a separator. A long
+	// malformed string of commas alone must not size the slice by its count.
+	out := make([][2]int, 0, min(strings.Count(s, ",")+1, (len(s)+1)/4))
+	for part := range strings.SplitSeq(s, ",") {
 		lo, hi, ok := strings.Cut(part, "-")
 		if !ok {
 			hi = lo
@@ -676,29 +678,48 @@ func parseSpans(s string) [][2]int {
 }
 
 func formatSpans(o Observation) string {
-	if o.Written {
-		parts := make([]string, 0, len(o.Shown))
-		for _, s := range o.Shown {
-			parts = append(parts, fmt.Sprintf("%d-%d", s[0], s[1]))
+	var b strings.Builder
+	encodeSpans(&b, o)
+	return b.String()
+}
+
+// A nil destination counts the exact on-disk bytes without constructing a
+// second copy of the record merely to check its size (ADR-108).
+func encodeSpans(dst *strings.Builder, o Observation) int64 {
+	var n int64
+	emit := func(p []byte) {
+		n += int64(len(p))
+		if dst != nil {
+			dst.Write(p)
 		}
-		s := "w" + strings.Join(parts, ",")
-		if o.Spans != nil { // ADR-161: only these lines are licensed
-			lic := make([]string, 0, len(o.Spans))
-			for _, sp := range o.Spans {
-				lic = append(lic, fmt.Sprintf("%d-%d", sp[0], sp[1]))
+	}
+	runs := func(spans [][2]int) {
+		var buf [42]byte // two signed 64-bit decimals, a comma and a dash
+		for i, s := range spans {
+			p := buf[:0]
+			if i != 0 {
+				p = append(p, ',')
 			}
-			s += "|" + strings.Join(lic, ",")
+			p = strconv.AppendInt(p, int64(s[0]), 10)
+			p = append(p, '-')
+			p = strconv.AppendInt(p, int64(s[1]), 10)
+			emit(p)
 		}
-		return s
 	}
-	if o.Whole() {
-		return "-"
+	switch {
+	case o.Written:
+		emit([]byte("w"))
+		runs(o.Shown)
+		if o.Spans != nil {
+			emit([]byte("|"))
+			runs(o.Spans)
+		}
+	case o.Whole():
+		emit([]byte("-"))
+	default:
+		runs(o.Spans)
 	}
-	parts := make([]string, 0, len(o.Spans))
-	for _, s := range o.Spans {
-		parts = append(parts, fmt.Sprintf("%d-%d", s[0], s[1]))
-	}
-	return strings.Join(parts, ",")
+	return n
 }
 
 // beforeLock runs after Record decides there is work and before it takes the
@@ -1063,7 +1084,7 @@ func save(root string, l Ledger) error {
 	}
 	sort.Strings(paths)
 
-	var b strings.Builder
+	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s%d %s\n", headerTag, formatVersion, writerName())
 	for _, p := range paths {
 		// A key holding a line feed would be read back as two records, the
@@ -1081,7 +1102,7 @@ func save(root string, l Ledger) error {
 		}
 		b.WriteString(line)
 	}
-	if err := state.WriteSynced(path, []byte(b.String()), 0o600); err != nil {
+	if err := state.WriteSynced(path, b.Bytes(), 0o600); err != nil {
 		return ledgerNotUpdated(err)
 	}
 	return nil
@@ -1094,7 +1115,8 @@ func Recordable(k string) bool { return !strings.Contains(k, "\n") }
 
 // recordSize is the length of the ledger line for o under key k.
 func recordSize(k string, o Observation) int64 {
-	return int64(len(fmt.Sprintf("%s  %s  %s\n", o.SHA, formatSpans(o), k)))
+	// Two pairs of spaces and the final LF surround the spans and key.
+	return int64(len(o.SHA)) + int64(len(k)) + 5 + encodeSpans(nil, o)
 }
 
 // recordWith is the record the ledger would hold after recording o: o merged
@@ -1114,15 +1136,11 @@ func covers(r, o Observation) bool {
 	if r.Whole() {
 		return true
 	}
-	// Linear after one sort of each: the spans merged into sorted, disjoint runs
-	// (copies; mergeSpans sorts in place), then one sweep with two cursors. Asking
-	// the record about every line of every span was quadratic in the spans (#740).
-	rs := mergeSpans(append([][2]int(nil), r.Spans...))
+	// Ledger runs are usually already ordered. Normalize only the exceptions
+	// and sweep once, without restarting at the first run for every line (#740).
+	rs := orderedRuns(r.Spans)
 	i := 0
-	for _, s := range mergeSpans(append([][2]int(nil), o.Spans...)) {
-		if s[1] < s[0] {
-			continue // an empty range is covered trivially, as Covers leaves it
-		}
+	for _, s := range orderedRuns(o.Spans) {
 		for i < len(rs) && rs[i][1] < s[0] {
 			i++
 		}
