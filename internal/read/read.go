@@ -202,6 +202,9 @@ type Range struct {
 // Options control how much of the answer is rendered. They exist so a caller
 // can ask the cheapest question that still decides what to do next.
 type Options struct {
+	// HeaderSHAs collects the full digest behind each ordinary file header, in
+	// order. MCP must distinguish replacements even if the eight printed digits tie.
+	HeaderSHAs *[]string
 	// Numbers prefixes each line with its number. On by default because a line
 	// number read here is the address written back in a plan.
 	Numbers bool
@@ -885,6 +888,12 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			fmt.Fprintf(withheld, "%s: %s", ShownPath(path), line)
 		}
 	}
+	// A multiline expression must not become a header or numbered line
+	// when MCP associates the report with checkpoints.
+	reportMiss := func(path, expr string) {
+		reportOn(path, "!! no match for %s\n", OneLine(expr))
+		problems++
+	}
 	var scratch []byte
 	for _, sp := range specs {
 		if opt.Stop != nil && opt.Stop() {
@@ -958,8 +967,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			// without the guard (Zy, 2026-10-23): a read that returns nothing
 			// stays visible, and the unchanged answer adds no problem of its own.
 			for _, m := range missed {
-				reportOn(sp.Path, "!! no match for %s\n", m)
-				problems++
+				reportMiss(sp.Path, m)
 			}
 			if !delivered {
 				fmt.Fprintf(withheld, "%s: WITHHELD: --max-chars reached\n", withheldName(sp))
@@ -992,8 +1000,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 				// range's diagnostic can use up the budget, as the unchanged answer does.
 				delivered := !bud.Over()
 				for _, m := range missed { // a range that would not have been served is still reported
-					reportOn(sp.Path, "!! no match for %s\n", m)
-					problems++
+					reportMiss(sp.Path, m)
 				}
 				if !delivered {
 					fmt.Fprintf(withheld, "%s: WITHHELD: --max-chars reached\n", withheldName(sp))
@@ -1047,6 +1054,9 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		}
 		if opt.Sub == nil {
 			fmt.Fprintln(w, header)
+			if opt.HeaderSHAs != nil && !opt.Count {
+				*opt.HeaderSHAs = append(*opt.HeaderSHAs, sha)
+			}
 		}
 		if bud.Over() { // the header did not fit: nothing of this file was shown
 			fmt.Fprintf(withheld, "%s: WITHHELD: --max-chars reached\n", withheldName(sp))
@@ -1101,8 +1111,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			// hashed this file and shown you none of it.
 			note(sp.Path, sha, [][2]int{})
 			if countMissed != "" {
-				reportOn(sp.Path, "!! no match for %s\n", countMissed)
-				problems++
+				reportMiss(sp.Path, countMissed)
 			}
 			continue
 		}
@@ -1134,8 +1143,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		served := [][2]int{}
 		whole := len(sp.Ranges) == 0
 		for _, m := range missed {
-			reportOn(sp.Path, "!! no match for %s\n", m)
-			problems++
+			reportMiss(sp.Path, m)
 		}
 		if opt.Sub != nil {
 			planned := opt.Sub.file(sp.Path, sha, lines, spans)

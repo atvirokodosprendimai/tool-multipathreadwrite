@@ -12677,17 +12677,17 @@ rm -rf "$R380" "$WORK/r380.out"
 # with no lines. A stat and a missed range must not enable an unlink or move.
 R387="$WORK/r387"; mkdir -p "$R387"
 e387() { env XDG_STATE_HOME="$WORK/s387" "$MRW" --root "$R387" "$@"; }
-: > "$R387/a"; : > "$R387/b"; : > "$R387/c"
-printf '@@ a - unlink\n@@ b - rename\nmoved\n@@ c - unlink\n' > "$WORK/plan387"
+: > "$R387/a"; : > "$R387/miss.txt"; : > "$R387/c"
+printf '@@ a - unlink\n@@ miss.txt - rename\nmoved\n@@ c - unlink\n' > "$WORK/plan387"
 e387 read --stat a > "$WORK/r387.out"; want 0 $? "387 stat an empty file"
-e387 read b:9 > "$WORK/r387.out" 2>&1; want 1 $? "387 a range misses the empty file"
+e387 read miss.txt:9 > "$WORK/r387.out" 2>&1; want 1 $? "387 a range misses the empty file"
 e387 read c > "$WORK/r387.out"; want 0 $? "387 read the valid sibling"
 out=$(e387 write --no-check "$WORK/plan387" 2>&1); want 1 $? "387 the two empty files still need reading"
-{ [ "$(grep -c 'has not been fully read' <<<"$out")" = 2 ] && [ -f "$R387/a" ] && [ -f "$R387/b" ] && [ -f "$R387/c" ] && [ ! -e "$R387/moved" ]; } \
+{ [ "$(grep -c 'has not been fully read' <<<"$out")" = 2 ] && [ -f "$R387/a" ] && [ -f "$R387/miss.txt" ] && [ -f "$R387/c" ] && [ ! -e "$R387/moved" ]; } \
   && ok "387 neither empty path nor the valid sibling changed" || bad "387 empty path: $out"
-e387 read a b > "$WORK/r387.out"; want 0 $? "387 a whole read supplies the evidence"
+e387 read a miss.txt > "$WORK/r387.out"; want 0 $? "387 a whole read supplies the evidence"
 out=$(e387 write --no-check "$WORK/plan387" 2>&1); want 0 $? "387 the same plan succeeds"
-{ [ -f "$R387/moved" ] && [ ! -e "$R387/a" ] && [ ! -e "$R387/b" ] && [ ! -e "$R387/c" ]; } \
+{ [ -f "$R387/moved" ] && [ ! -e "$R387/a" ] && [ ! -e "$R387/miss.txt" ] && [ ! -e "$R387/c" ]; } \
   && ok "387 only the renamed file remains" || bad "387 pair: $out"
 
 # 388. ADR-039 and ADR-161: a fitting answer can be used as sent. A plan

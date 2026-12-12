@@ -345,93 +345,63 @@ func unrecordableName(sl servedSlice, key string, found bool) bool {
 	return err == nil && strings.ContainsFunc(u, func(r rune) bool { return r < 0x20 || r == 0x7f })
 }
 
-// markServed interleaves checkpoints through each file of a fitting report
-// and returns the marked text plus per-path spans. A report with no numbered
-// lines is returned unchanged and holds nothing. observed is what the read
-// recorded: a slice of the version it names is bracketed only where it
-// recorded a line (ADR-154); a slice of another version is held by nobody
-// (heldSpans), so its grouping licenses nothing either way.
-func markServed(report string, observed map[string]seen.Observation) (string, map[string]map[string]map[string][2]int) {
-	slices := splitServed(report)
-	if len(slices) == 0 {
-		return report, nil
-	}
+// markServed brackets only the lines of the version we can hold. A second
+// spec can see a replacement even when the displayed SHA prefixes agree.
+// Construct pending entries at the same time as their markers so the size
+// limit counts exactly the IDs promised in this answer.
+func markServed(report string, observed map[string]seen.Observation, versions []string) (string, map[string]pending, error) {
 	var out strings.Builder
-	byPath := map[string]map[string]map[string][2]int{}
 	shown := shownKeys(observed)
-	for _, sl := range slices {
+	recorded := make(map[string]func(int) bool)
+	var fresh map[string]pending
+	for _, sl := range splitServed(report) {
+		if sl.sha == "" { // REFUSED, UNREADABLE, unchanged or a summary
+			out.WriteString(sl.text)
+			continue
+		}
+		if len(versions) == 0 || !strings.HasPrefix(versions[0], sl.sha) {
+			return "", nil, fmt.Errorf("no matching version for %s", sl.path)
+		}
+		version := versions[0]
+		versions = versions[1:]
 		key, found := servedKey(sl.path, shown)
-		// #716, #740: a file whose name the ledger cannot hold is served as it is,
-		// and says so; an ack cannot name it.
 		if unrecordableName(sl, key, found) {
 			out.WriteString(sl.text)
 			out.WriteString(unrecordableNameNote)
 			continue
 		}
-		var o seen.Observation
-		if found {
-			o = observed[key]
+		o := observed[key]
+		if !found || o.SHA == "" {
+			return "", nil, fmt.Errorf("no observation for %s", sl.path)
 		}
-		marked, spans := interleave(sl.text, recordedIn(o, found, sl.sha))
+		if o.SHA != version {
+			out.WriteString(sl.text)
+			out.WriteString("-- not licensed: a later read of this path saw a different version. Read this range again before editing.\n")
+			continue
+		}
+		// Many specs for one path share the same (possibly overlapping) spans.
+		if recorded[key] == nil {
+			recorded[key] = recordedIn(o)
+		}
+		marked, spans := interleave(sl.text, recorded[key])
 		out.WriteString(marked)
-		// Kept per file AND per version: two specs naming one file — a list
-		// split into ranges, each with its own max_lines budget — are two
-		// slices, and the second must not drop the first one's checkpoints
-		// (review of #318). But read.Run reads the file once per spec, so a
-		// writer between them leaves slices of two versions; heldSpans keeps
-		// only those of the version the observation names (the review of the
-		// merge, which licensed a line served from an older version).
-		if sl.path != "" && len(spans) > 0 {
-			p := filepath.Clean(sl.path)
-			if found {
-				p = filepath.Clean(key)
+		if len(spans) > 0 {
+			if fresh == nil {
+				fresh = make(map[string]pending, max(len(observed), len(spans)))
 			}
-			if byPath[p] == nil {
-				byPath[p] = map[string]map[string][2]int{}
-			}
-			if first := byPath[p][sl.sha]; first != nil {
-				maps.Copy(first, spans)
-			} else {
-				byPath[p][sl.sha] = spans
-			}
+			addPending(fresh, key, version, spans)
 		}
 	}
-	// A slice interleave declined to mark (ADR-108: bytes that are not valid
-	// UTF-8) still carries its notice, so the text is served marked whenever any
-	// slice changed, and the footer is added only when something can be acked.
-	if out.String() == report {
-		return report, nil
+	if len(versions) > 0 {
+		return "", nil, fmt.Errorf("missing header for %d read versions", len(versions))
 	}
-	if len(byPath) > 0 {
+	if len(fresh) > 0 {
 		fmt.Fprintf(&out, "-- This serve licenses NOTHING until you acknowledge it.\n-- %s\n", AckRule)
 	}
-	return out.String(), byPath
+	return out.String(), fresh, nil
 }
 
-// heldSpans is what a read may hold for one file: the checkpoints of every
-// slice served from the version whose sha the observation names, merged, and
-// none from a version a writer replaced between specs — those lines are not
-// what the file holds now. bySHA is keyed by the header's sha prefix.
-// The caller only reads the result, so a single version needs no copy.
-func heldSpans(bySHA map[string]map[string][2]int, sha string) map[string][2]int {
-	held := map[string][2]int{}
-	for prefix, spans := range bySHA {
-		if prefix != "" && strings.HasPrefix(sha, prefix) {
-			if len(bySHA) == 1 {
-				return spans
-			}
-			maps.Copy(held, spans)
-		}
-	}
-	return held
-}
-
-// recordedIn is which lines of a served slice the read recorded, or nil — every
-// line — when the observation is of another version or there is none.
-func recordedIn(o seen.Observation, found bool, sha string) func(int) bool {
-	if !found || sha == "" || !strings.HasPrefix(o.SHA, sha) {
-		return nil
-	}
+func recordedIn(o seen.Observation) func(int) bool {
 	o = o.Indexed()
 	return func(line int) bool { return o.Covers(line, line) }
 }

@@ -69,11 +69,11 @@ func TestMatchBudgetKeepsMissesAndCountsOnlyCompleteHits(t *testing.T) {
 func BenchmarkSparseReadAndMissingEnd(b *testing.B) {
 	for _, n := range []int{1024, 4096, 16384} {
 		for _, missing := range []bool{false, true} {
-			sp, err := ParseSpec("x:/hit/")
+			sp, err := ParseSpec("input.txt:/hit/")
 			sp.Data = bytes.Repeat([]byte("hit\ngap\nskip\n"), n)
 			opt := Options{Numbers: true, NextLine: true, MaxMatches: &n}
 			if missing {
-				sp, err = ParseSpec("x:/START/,/END/")
+				sp, err = ParseSpec("input.txt:/START/,/END/")
 				sp.Data = bytes.Repeat([]byte("START\n"), n)
 				opt.MaxMatches = nil
 			}
@@ -84,8 +84,8 @@ func BenchmarkSparseReadAndMissingEnd(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
 					obs, p := Run(io.Discard, ".", []Spec{sp}, opt)
-					if missing && (p != 1 || len(obs["x"].Spans) != 0) || !missing && (p != 0 || len(obs["x"].Spans) != n) {
-						b.Fatalf("n=%d, problems=%d spans=%d", n, p, len(obs["x"].Spans))
+					if missing && (p != 1 || len(obs["input.txt"].Spans) != 0) || !missing && (p != 0 || len(obs["input.txt"].Spans) != n) {
+						b.Fatalf("n=%d, problems=%d spans=%d", n, p, len(obs["input.txt"].Spans))
 					}
 				}
 			})

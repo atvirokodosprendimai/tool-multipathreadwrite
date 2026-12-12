@@ -42,7 +42,7 @@ func guardPaths(guards []read.Guard) []string {
 func guardNotes(unused []string) string {
 	var b strings.Builder
 	for _, p := range unused {
-		fmt.Fprintf(&b, "\n-- guard not used: %s (this read did not serve it)", p)
+		fmt.Fprintf(&b, "\n-- guard not used: %s (this read did not serve it)", read.ShownPath(p))
 	}
 	return b.String()
 }

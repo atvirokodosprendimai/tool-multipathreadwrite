@@ -209,10 +209,46 @@ func TestReadPlanKeepsAckNotesOutOfThePlan(t *testing.T) {
 	}
 }
 
+func TestMultilineDiagnosticKeepsTheSiblingCheckpoint(t *testing.T) {
+	const label = "x\n==> stray  1L  1B  sha 12345678\ny"
+	for _, tc := range []struct {
+		name, note string
+		args       map[string]any
+	}{
+		{"miss", "!! no match for", map[string]any{"specs": []string{"a.txt", "b.txt:/" + label + "/"}}},
+		{"unchanged miss", "!! no match for", map[string]any{"specs": []string{"a.txt", "b.txt:/" + label + "/"}, "if_changed": map[string]string{"b.txt": seen.SHA([]byte("other\n"))[:8]}}},
+		{"unused guard", "-- guard not used:", map[string]any{"specs": []string{"."}, "grep": "ok", "if_changed": map[string]string{label: "12345678"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := tree161(t, map[string]string{"a.txt": "ok\n", "b.txt": "other\n"})
+			res, rpcErr := directCall742(t, root, "mrw_read", tc.args)
+			if rpcErr != nil {
+				t.Fatal(rpcErr)
+			}
+			text := res.Content[0].Text
+			ids := checkpointsIn(text)
+			if len(ids) != 1 || !strings.Contains(text, tc.note) || !strings.Contains(text, "x\\n==> stray  1L  1B  sha 12345678\\ny") {
+				t.Fatalf("lost sibling or multiline diagnostic: %q", text)
+			}
+			span := fmt.Sprintf("-- ck %[1]s open lines 1-1 (1 lines follow)\n 1| ok\n-- ck %[1]s close", ids[0])
+			if !strings.Contains(text, span) {
+				t.Fatalf("incomplete checkpoint: %q", text)
+			}
+			w, rpcErr := directCall742(t, root, "mrw_write", map[string]any{"ack": ids, "plan": "@@ a.txt 1 replace\nchanged\n"})
+			if rpcErr != nil || w.IsError {
+				t.Fatalf("write: %v %v", rpcErr, w)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, "a.txt")); err != nil || string(got) != "changed\n" {
+				t.Fatalf("acknowledged edit: %q %v", got, err)
+			}
+		})
+	}
+}
+
 func TestOneAnswerCannotEvictItsOwnCheckpoints(t *testing.T) {
-	root := tree161(t, map[string]string{"a": strings.Repeat("hit\ngap\nskip\n", maxPending+1)})
+	root := tree161(t, map[string]string{"input.txt": strings.Repeat("hit\ngap\nskip\n", maxPending+1)})
 	for _, n := range []int{maxPending + 1, maxPending} {
-		res, rpcErr := directCall742(t, root, "mrw_read", map[string]any{"specs": []string{"a:/hit/"}, "max_lines": n * 2})
+		res, rpcErr := directCall742(t, root, "mrw_read", map[string]any{"specs": []string{"input.txt:/hit/"}, "max_lines": n * 2})
 		if rpcErr != nil {
 			t.Fatal(rpcErr)
 		}
@@ -221,8 +257,8 @@ func TestOneAnswerCannotEvictItsOwnCheckpoints(t *testing.T) {
 			t.Fatal(err)
 		}
 		if n > maxPending {
-			if !res.IsError || !strings.Contains(res.Content[0].Text, "checkpoint") || len(store) != 0 {
-				t.Fatalf("promised %d checkpoints, held %d", len(checkpointsIn(res.Content[0].Text)), len(store))
+			if !res.IsError || !strings.Contains(res.Content[0].Text, fmt.Sprintf("needs %d checkpoints and only %d fit", n, maxPending)) || len(store) != 0 {
+				t.Fatalf("over capacity: held %d, response %.200q", len(store), res.Content[0].Text)
 			}
 			continue
 		}
@@ -235,32 +271,39 @@ func TestOneAnswerCannotEvictItsOwnCheckpoints(t *testing.T) {
 				t.Fatalf("dropped id %v", id)
 			}
 		}
-		ack, rpcErr := directCall742(t, root, "mrw_read", map[string]any{"specs": []string{"a"}, "stat": true, "ack": ids})
+		ack, rpcErr := directCall742(t, root, "mrw_read", map[string]any{"specs": []string{"input.txt"}, "stat": true, "ack": ids})
 		if rpcErr != nil || ack.IsError || strings.Contains(ack.Content[0].Text, "matched no checkpoint") {
 			t.Fatalf("ack: %v %v", rpcErr, ack)
 		}
 		l, err := seen.Load(root)
-		if err != nil || l["a"].SHA == "" || !l["a"].Covers(n*3-2, n*3-1) || l["a"].Covers(3, 3) {
+		if err != nil || l["input.txt"].SHA == "" || !l["input.txt"].Covers(n*3-2, n*3-1) || l["input.txt"].Covers(3, 3) {
 			t.Fatalf("wrong boundary licence: %v", err)
 		}
 	}
 }
 
-func TestOneVersionDoesNotCopyItsCheckpoints(t *testing.T) {
-	spans := make(map[string][2]int, maxPending)
-	for i := range maxPending {
-		spans[fmt.Sprint(i)] = [2]int{i + 1, i + 1}
+func TestRepeatedSpecsShareTheSameSpanIndex(t *testing.T) {
+	const n = 2000
+	text := strings.Repeat("==> a.txt  3L  12B  sha aaaaaaaa\n@@ 1-1\n    1| A1\n", n)
+	spans := make([][2]int, n)
+	versions := make([]string, n)
+	sha := strings.Repeat("a", 64)
+	for i := range spans {
+		spans[i] = [2]int{1, 1}
+		versions[i] = sha
 	}
-	bySHA := map[string]map[string][2]int{"01234567": spans}
-	var got map[string][2]int
-	n := testing.AllocsPerRun(3, func() {
-		got = heldSpans(bySHA, "0123456789")
-	})
-	if len(got) != maxPending || n > 1 {
-		t.Errorf("selected %d of %d checkpoints with %.0f allocations", len(got), maxPending, n)
+	obs := map[string]seen.Observation{"a.txt": {SHA: sha, Spans: spans}}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	marked, held, err := markServed(text, obs, versions)
+	runtime.ReadMemStats(&after)
+	if err != nil || len(held) != n || len(checkpointsIn(marked)) != n || len(obs["a.txt"].Spans) != n {
+		t.Fatalf("got %d pending: %v", len(held), err)
 	}
-	if len(heldSpans(bySHA, "fedcba98")) != 0 {
-		t.Error("selected another version's checkpoints")
+	// Copying all 2,000 spans for each slice alone costs 64 MB.
+	if bytes := after.TotalAlloc - before.TotalAlloc; bytes > 32<<20 {
+		t.Errorf("marking %d repeated ranges allocated %d bytes", n, bytes)
 	}
 }
 

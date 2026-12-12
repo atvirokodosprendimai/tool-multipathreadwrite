@@ -637,7 +637,8 @@ func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResu
 	// the line they end on, so a page must not add it (ADR-161 Decision 10).
 	var unchanged []read.Unchanged
 	var capped int
-	observed, problems := read.Run(w, root, specs, read.Options{Numbers: true, Stat: a.Stat, MaxLines: a.MaxLines, MaxCols: a.MaxCols, Count: a.Count, Counts: counts, Stop: stop, Page: source, Quiet: a.Quiet, NextLine: true, IfChanged: keyed, Unchanged: &unchanged, Capped: &capped})
+	var versions []string
+	observed, problems := read.Run(w, root, specs, read.Options{Numbers: true, HeaderSHAs: &versions, Stat: a.Stat, MaxLines: a.MaxLines, MaxCols: a.MaxCols, Count: a.Count, Counts: counts, Stop: stop, Page: source, Quiet: a.Quiet, NextLine: true, IfChanged: keyed, Unchanged: &unchanged, Capped: &capped})
 	_ = w.Flush()
 
 	// A result over the declared limit is REFUSED, not truncated.
@@ -809,7 +810,10 @@ func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResu
 	// Markers and the footer are composed before hold; an encode that now
 	// exceeds the ceiling takes the overflow path above and holds nothing.
 	if len(observed) > 0 {
-		marked, byPath := markServed(report, observed)
+		marked, fresh, err := markServed(report, observed, versions)
+		if err != nil {
+			return callToolResult{}, &rpcError{Code: codeInternal, Message: "holding checkpoints: " + err.Error()}
+		}
 		if marked != report {
 			marked += newerLine(root)
 		}
@@ -841,18 +845,6 @@ func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResu
 					return page, nil
 				}
 				return errorResult(renderedFitMessage(encodedSize(markedServed), cw)), nil
-			}
-			var fresh map[string]pending
-			for path, bySHA := range byPath {
-				o, ok := observationOf(observed, path)
-				if !ok || o.SHA == "" {
-					return callToolResult{}, &rpcError{Code: codeInternal, Message: "holding checkpoints: no observation for " + path}
-				}
-				spans := heldSpans(bySHA, o.SHA)
-				if fresh == nil {
-					fresh = make(map[string]pending, max(len(byPath), len(spans)))
-				}
-				addPending(fresh, path, o.SHA, spans)
 			}
 			if len(fresh) > batch.available() {
 				if walked {
@@ -2259,7 +2251,7 @@ func firstPage(root string, specs []string, cw *capped, maxCols int, batch *ackB
 		}
 		var recorded func(int) bool
 		if o, ok := observationOf(observed, sp.Path); ok {
-			recorded = recordedIn(o, true, o.SHA)
+			recorded = recordedIn(o)
 		}
 		text, spans := interleave(b.String(), recorded)
 		next := fmt.Sprintf("%s:%d-", path, end+1)

@@ -47,35 +47,35 @@ func TestEmptyPathOperationsNeedWholeFileEvidence(t *testing.T) {
 		args []string
 		code int
 	}{
-		{"stat", []string{"--stat", "x", "y"}, 0},
-		{"miss", []string{"x:900", "y:900"}, 1},
+		{"stat", []string{"--stat", "left", "right"}, 0},
+		{"miss", []string{"left:900", "right:900"}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			for _, name := range []string{"x", "y", "z"} {
+			for _, name := range []string{"left", "right", "z"} {
 				if err := os.WriteFile(filepath.Join(root, name), nil, 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if out, code := runIn(t, root, append([]string{"read"}, tc.args...)...); code != tc.code {
+			if out, code := runIn(t, root, append([]string{"read"}, tc.args...)...); code != tc.code || tc.name == "miss" && strings.Count(out, "no match for 900 (file has 0 lines)") != 2 {
 				t.Fatalf("read: %d %s", code, out)
 			}
 			if out, code := runIn(t, root, "read", "z"); code != 0 {
 				t.Fatal(out)
 			}
 			plan := filepath.Join(t.TempDir(), "move")
-			if err := os.WriteFile(plan, []byte("@@ x - unlink\n@@ y - rename\nmoved\n@@ z - unlink\n"), 0o644); err != nil {
+			if err := os.WriteFile(plan, []byte("@@ left - unlink\n@@ right - rename\nmoved\n@@ z - unlink\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 			if out, code := runIn(t, root, "write", plan); code != 1 || strings.Count(out, "has not been fully read") != 2 {
 				t.Fatalf("want two refusals and a skipped sibling, exit %d: %s", code, out)
 			}
-			for _, name := range []string{"x", "y", "z"} {
+			for _, name := range []string{"left", "right", "z"} {
 				if _, err := os.Stat(filepath.Join(root, name)); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if out, code := runIn(t, root, "read", "x", "y"); code != 0 {
+			if out, code := runIn(t, root, "read", "left", "right"); code != 0 {
 				t.Fatal(out)
 			}
 			if out, code := runIn(t, root, "write", plan); code != 0 {
