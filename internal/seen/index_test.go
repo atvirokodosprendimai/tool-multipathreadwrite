@@ -3,11 +3,52 @@ package seen
 import (
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
+
+// A Windows Lstat may defer fetching the file ID until SameFile. An equal
+// size and mtime must not hide a replacement made before the late Record.
+func TestLateReadSeesReplacementWithSameSizeAndTime(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	stamp := time.Unix(1700000000, 0)
+	write := func(data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Record(root, map[string]Observation{"f.txt": {SHA: SHA([]byte(data)), Written: true}}); err != nil {
+			t.Fatal(err)
+		}
+		p, err := ReadPath(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("old")
+	late := BeginRead(root)
+	write("new")
+	now, err := os.Lstat(late.path)
+	if err != nil || late.before == nil || now.Size() != late.before.Size() || !now.ModTime().Equal(late.before.ModTime()) {
+		t.Fatalf("fixture did not tie size and time: %v", err)
+	}
+	if err := late.Record(map[string]Observation{"f.txt": {SHA: SHA([]byte("old"))}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(root)
+	if err != nil || got["f.txt"].SHA != SHA([]byte("new")) || !got["f.txt"].Written {
+		t.Fatalf("late read displaced the new write: %v %v", got, err)
+	}
+}
 
 func TestReadSHAReusesScratchForLargeFiles(t *testing.T) {
 	const n = 32

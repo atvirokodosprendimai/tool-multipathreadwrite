@@ -17,19 +17,30 @@ import (
 type Read struct {
 	root, path string
 	before     os.FileInfo
+	uncertain  bool
 }
 
 // BeginRead takes no lock across a read or the delivery of its answer.
 func BeginRead(root string) Read {
 	top, _ := state.Checkout(root)
-	path, _ := writePath(top)
-	info, _ := os.Lstat(path)
-	return Read{root: root, path: path, before: info}
+	path, err := writePath(top)
+	if err != nil {
+		return Read{root: root, uncertain: true}
+	}
+	info, err := os.Lstat(path)
+	// On Windows Lstat defers looking up the file ID until SameFile.
+	// Capture it now, before serving any content, as in ADR-107. If the
+	// lookup failed, a later lookup by name could identify the replacement.
+	uncertain := err != nil && !os.IsNotExist(err) || info != nil && !os.SameFile(info, info)
+	return Read{root: root, path: path, before: info, uncertain: uncertain}
 }
 
 // Every save replaces the ledger. Only if it could have changed do we need
 // to check conflicting or absent entries on disk, under the ledger lock.
 func (r Read) changed() bool {
+	if r.uncertain {
+		return true
+	}
 	if r.path == "" { // Record by the writer itself
 		return false
 	}
