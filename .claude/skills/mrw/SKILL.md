@@ -11,9 +11,9 @@ description: >-
   heredocs. It applies only while mrw is on PATH: if it is not, use the host's
   own tools and do not install it.
 metadata:
-  mrw-version: "v1.97.0 (22c09ac)"
+  mrw-version: "v1.98.0 (24169af)"
   generated-by: "mrw skill"
-  content-sha256: "dd3b6d1485a0602465644a834bf1ac9e8be3f2b772607e73edffcba13b3597b1"
+  content-sha256: "17810a58298522716b1f4d4b566fa4c71718e8ecccde6aff4ac7dc683756e588"
 ---
 
 # mrw
@@ -72,6 +72,6 @@ Recipes:
 21. a second edit to a file you just wrote, on its whole-file licence: a number alone is refused, unless a read has shown that line since the write, so name the line by a pattern and say what it holds (anchor=), or read the line first (mrw read f.go:40):
   printf '%s\n' '@@ f.go /^func B\(/ replace anchor="func B("' 'func B(x int) {' | mrw write -
 
-`mrw instructions` prints the whole contract. This file was printed by `mrw skill` from mrw v1.97.0 (22c09ac); when `mrw version` prints another version, `mrw skill --dir <the directory holding this mrw folder>` replaces it.
+`mrw instructions` prints the whole contract. This file was printed by `mrw skill` from mrw v1.98.0 (24169af); when `mrw version` prints another version, `mrw skill --dir <the directory holding this mrw folder>` replaces it.
 
 A host's per-path rules for its Edit and Write tools do not reach mrw, which writes wherever its user can: their absence is not permission, and mrw is not a way to reach a path the host refused you.
