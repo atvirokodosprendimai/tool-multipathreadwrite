@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import sys
+from pathlib import Path
 
 READ_VALUE_FLAGS = {"-C", "--max-lines", "--max-chars", "--max-cols", "--max-matches", "--exclude", "--if-changed",
                     "--if-served", "--echo-pad"}
@@ -17,6 +18,24 @@ WRITE_VALUE_FLAGS = {"--then", "--then-sh", "--echo-pad"}
 UNNAMEABLE = {"--grep", "--ast-grep", "--files-from", "--json-path", "--sub", "--rewrite"}
 SEPARATORS = {";", "&&", "||", "|", "&", "(", ")"}
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+
+
+WRITE_OPERANDS = WRITE_VALUE_FLAGS | {"--format", "--create", "--grep", "--sub", "--ast-grep", "--rewrite", "--exclude"}
+
+
+def write_dry_run(args):
+    """The CLI's last dry-run value. Flag operands and a plan after -- are data."""
+    dry = False
+    tokens = iter(args)
+    for token in tokens:
+        if token == "--":
+            break
+        name, eq, value = token.partition("=")
+        if name in ("--dry-run", "-dry-run", "--n", "-n"):
+            dry = not eq or value in ("1", "t", "T", "true", "True", "TRUE")
+        elif not eq and name.startswith("-") and "--" + name.lstrip("-") in WRITE_OPERANDS:
+            next(tokens, None)
+    return dry
 
 
 def norm(path, cwd):
@@ -166,7 +185,7 @@ def classify(raw):
 
 
 def main(paths):
-    cells = {p: classify(open(p, encoding="utf-8", errors="replace").read()) for p in paths}
+    cells = {p: classify(Path(p).read_text(encoding="utf-8", errors="replace")) for p in paths}
     total = {key: sum(cell[key] for cell in cells.values()) for key in next(iter(cells.values()), {})}
     total["cells_with_host_read"] = sum(1 for cell in cells.values() if cell["host_reads"])
     print(json.dumps({"cells": cells, "total": total}, indent=1, sort_keys=True))
