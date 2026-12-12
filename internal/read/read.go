@@ -12,6 +12,7 @@
 package read
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -39,7 +40,7 @@ import (
 // (ADR-104). Both read a file whole to answer any range of it, so a larger one
 // is refused by its size rather than held in memory. A variable so a test can
 // lower it.
-var maxFileBytes int64 = 1 << 30
+var maxFileBytes = seen.MaxReadBytes
 
 // overFileCap is the refusal of a file of size bytes, over maxFileBytes.
 func overFileCap(size int64) string {
@@ -86,12 +87,15 @@ var afterProbeResolveFn = func() {}
 // descriptor rather than the caller's earlier stat, so a path swapped in between
 // is judged as it is.
 func readCappedIn(root, full string) ([]byte, error) {
-	rd, err := rooted.NewReader(root)
+	return readCappedInto(root, full, nil)
+}
+
+func readCappedInto(root, full string, scratch []byte) ([]byte, error) {
+	f, fi, err := rooted.OpenRead(root, full)
 	if err != nil {
 		return nil, err
 	}
-	defer rd.Close()
-	return readCappedWith(rd, full)
+	return readCappedFile(f, fi, scratch)
 }
 
 // readCappedWith is readCappedIn through a root already held open: a walk holds
@@ -101,11 +105,11 @@ func readCappedWith(rd *rooted.Reader, full string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return readCappedFile(f, fi)
+	return readCappedFile(f, fi, nil)
 }
 
 // readCappedFile reads the open file f whole, up to maxFileBytes, and closes it.
-func readCappedFile(f *os.File, fi fs.FileInfo) ([]byte, error) {
+func readCappedFile(f *os.File, fi fs.FileInfo, scratch []byte) ([]byte, error) {
 	defer func() { _ = f.Close() }()
 	if fi.IsDir() {
 		return nil, errIsDirectory
@@ -113,7 +117,7 @@ func readCappedFile(f *os.File, fi fs.FileInfo) ([]byte, error) {
 	if fi.Mode().IsRegular() && fi.Size() > maxFileBytes {
 		return nil, errOverFileCap{size: fi.Size(), exact: true}
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	b, err := readSized(f, fi.Size(), maxFileBytes, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +125,22 @@ func readCappedFile(f *os.File, fi fs.FileInfo) ([]byte, error) {
 		return nil, errOverFileCap{size: int64(len(b))}
 	}
 	return b, nil
+}
+
+// readSized uses the descriptor size only as a hint. Keep the extra byte
+// that detects growth beyond the limit. The final EOF probe needs MinRead
+// bytes free or bytes.Buffer doubles a full buffer before it knows it is done.
+func readSized(f io.Reader, size, limit int64, scratch []byte) ([]byte, error) {
+	r := io.LimitReader(f, limit+1)
+	if size < bytes.MinRead || size > bigFile {
+		return io.ReadAll(r)
+	}
+	if need := int(size) + bytes.MinRead; cap(scratch) < need {
+		scratch = make([]byte, 0, need)
+	}
+	b := bytes.NewBuffer(scratch[:0])
+	_, err := b.ReadFrom(r)
+	return b.Bytes(), err
 }
 
 // Sentinels for an address end that is not a plain line number. They are
@@ -142,6 +162,24 @@ type Spec struct {
 	// standard input, read once by the caller (ADR-161). Nothing resolves it on
 	// disk, and the caller records no observation of it.
 	Data []byte
+	page *PageSource
+}
+
+// PageSource keeps the already opened, split and hashed file for fitting
+// one answer. A continuation starts a new read and sees the file anew.
+type PageSource struct {
+	path, sha string
+	data      []byte
+	lines     []string
+}
+
+// Len is the number of lines in the captured version, zero for an empty or unavailable file.
+func (p *PageSource) Len() int { return len(p.lines) }
+
+// Range renders a page of this version through Run, with the original
+// digest, path and line endings, even if the file changed during delivery.
+func (p *PageSource) Range(start, end int) Spec {
+	return Spec{Path: p.path, Data: p.data, page: p, Ranges: []Range{{Start: start, End: end}}}
 }
 
 // Range is one span of a file. Exactly one of the numeric or regexp form is
@@ -207,6 +245,9 @@ type Options struct {
 	// caller that has already decided to refuse the answer stops paying for the
 	// rest of it (ADR-078). Nil reads every spec.
 	Stop func() bool
+	// Page captures one open-ended file for pagination. With Page, Stop
+	// can also discard the rest of the rendering once the answer overflows.
+	Page *PageSource
 	// Sub, when set, makes the read print a plan instead of lines (ADR-161):
 	// w then carries only what could not be served, and Sub the plan. Only the
 	// lines planned are recorded as read.
@@ -844,6 +885,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			fmt.Fprintf(withheld, "%s: %s", ShownPath(path), line)
 		}
 	}
+	var scratch []byte
 	for _, sp := range specs {
 		if opt.Stop != nil && opt.Stop() {
 			break
@@ -866,12 +908,17 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			b = sp.Data // ADR-161: standard input, one unnamed file
 		} else {
 			var englishUnreadable, ok bool
-			if b, englishUnreadable, ok = load(report, root, &sp); !ok {
+			if b, englishUnreadable, ok = load(report, root, &sp, scratch); !ok {
 				if englishUnreadable {
 					englishUnreadables++
 				}
 				problems++
 				continue
+			}
+			// A page retains its bytes. Other reads finish with this file
+			// before the next load, so they can share one bounded buffer.
+			if opt.Page == nil && cap(b) > cap(scratch) && cap(b) <= bigFile+bytes.MinRead {
+				scratch = b
 			}
 		}
 		// ADR-073: a file mrw cannot split into lines (a UTF-16 or UTF-32 BOM,
@@ -882,7 +929,15 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		// the lines rather than building them. A guard (--if-changed, --if-served),
 		// a match budget, a count and an outline still need the lines themselves.
 		headerOnly := opt.Stat && !guarded && !servedAsked && !opt.Count && !opt.Outline && opt.MaxMatches == nil
-		lines, eol, final, nlines, sha := prepareRead(b, headerOnly)
+		var lines []string
+		var eol, sha string
+		var final bool
+		var nlines int
+		if p := sp.page; p != nil {
+			lines, nlines, sha = p.lines, p.Len(), p.sha
+		} else {
+			lines, eol, final, nlines, sha = prepareRead(b, headerOnly)
+		}
 		fileLines[filepath.Clean(sp.Path)] = nlines
 		// ADR-169: the caller holds this file's sha, so the spec is answered in
 		// one line, not served, and nothing is recorded: the answer is about
@@ -949,19 +1004,23 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 				continue
 			}
 		}
+		if opt.Page != nil {
+			*opt.Page = PageSource{path: sp.Path, sha: sha, data: b, lines: lines}
+		}
 		// ADR-179 Decision (g): the match budget is spent before the header, so
 		// a file the budget leaves nothing of has none and is not observed.
-		var budgeted []span
-		var taken []span // the hits the budget counted shown, to be checked against what is printed
+		var spans []span
+		var missed []string
+		var taken []int // hit ends, only when another cap could cut a charged match
 		fileLeft := 0
 		budgetOn := opt.MaxMatches != nil && len(sp.Ranges) > 0
 		if budgetOn {
-			budgeted, taken, fileLeft = matchBudget(sp.Ranges, lines, opt, &matchShown)
+			spans, taken, fileLeft, missed = matchBudget(sp.Ranges, lines, opt, &matchShown, bud != nil || opt.MaxLines != nil)
 			if fileLeft > 0 {
 				matchLeft += fileLeft
 				matchLeftFiles++
 			}
-			if len(budgeted) == 0 && fileLeft > 0 {
+			if len(spans) == 0 && fileLeft > 0 {
 				continue
 			}
 		}
@@ -1056,9 +1115,8 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 				*opt.WholeNames = append(*opt.WholeNames, sp.Path)
 			}
 		}
-		spans, missed := resolve(sp.Ranges, lines, opt.Context, b)
-		if budgetOn {
-			spans = budgeted
+		if !budgetOn {
+			spans, missed = resolve(sp.Ranges, lines, opt.Context, b)
 		}
 		// served accumulates only what is actually PRINTED below, so a withheld
 		// span never counts as seen. whole starts as a fact about the REQUEST
@@ -1151,11 +1209,11 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		// --no-comments cut anything, so a budget cannot change the width it is
 		// measured in.
 		width := 1
-		for _, s := range spans {
-			width = max(width, len(strconv.Itoa(s.end)))
+		if len(spans) > 0 {
+			width = len(strconv.Itoa(spans[len(spans)-1].end))
 		}
 		stopped := false
-		var printed [][2]int // the lines of each span that reached the answer
+		printedThrough := 0
 		for si, sn := range spans {
 			n := sn.end - sn.start + 1
 			if capped && budget <= 0 {
@@ -1211,6 +1269,9 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			// are recorded as two spans.
 			pieceStart := sn.start
 			for i := 0; i < n; i++ {
+				if (opt.Page != nil || sp.page != nil) && opt.Stop != nil && opt.Stop() {
+					return observed, problems
+				}
 				ln := sn.start + i
 				if ln < len(cm) && cm[ln] && plain[ln] {
 					end := ln
@@ -1226,7 +1287,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 						fmt.Fprintf(w, "-- … %d comment line(s), %d-%d\n", end-ln+1, ln, end)
 						if bud.Over() { // the note did not fit: it and the rest of the span are withheld
 							if ln-1 >= sn.start {
-								printed = append(printed, [2]int{sn.start, ln - 1})
+								printedThrough = ln - 1
 							}
 							withholdFrom(si, ln)
 							stopped = true
@@ -1259,7 +1320,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 						served = append(served, [2]int{pieceStart, ln - 1})
 					}
 					if ln-1 >= sn.start {
-						printed = append(printed, [2]int{sn.start, ln - 1})
+						printedThrough = ln - 1
 					}
 					withholdFrom(si, ln)
 					stopped = true
@@ -1284,7 +1345,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 						}
 						fmt.Fprintf(w, "-- ×%d: lines %d-%d like %d%s\n", end-ln+1, ln, end, ln, like)
 						if bud.Over() { // the note did not fit: the rest of the span is withheld
-							printed = append(printed, [2]int{sn.start, ln})
+							printedThrough = ln
 							withholdFrom(si, ln+1)
 							stopped = true
 							break
@@ -1299,7 +1360,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			if end := sn.start + n - 1; end >= pieceStart {
 				served = append(served, [2]int{pieceStart, end})
 			}
-			printed = append(printed, [2]int{sn.start, sn.start + n - 1})
+			printedThrough = sn.start + n - 1
 			if cut > 0 {
 				reportOn(sp.Path, "!! %d more line(s) withheld: --max-lines reached\n", cut)
 				problems++
@@ -1309,14 +1370,13 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		}
 		// A match the budget counted shown but --max-lines or --max-chars kept
 		// from the answer was not shown: it is returned to the count.
-		if budgetOn {
+		// Every charged hit is inside a selected span. Both caps keep a prefix
+		// of those sorted spans, so only the end of each hit matters, even
+		// when the hits arrived out of order.
+		if len(taken) > 0 {
 			unprinted := 0
-			for _, h := range taken {
-				in := false
-				for _, p := range printed {
-					in = in || (h.start >= p[0] && h.end <= p[1])
-				}
-				if !in {
+			for _, end := range taken {
+				if end > printedThrough {
 					unprinted++
 				}
 			}
@@ -1380,7 +1440,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 // not; englishUnreadable says the failure was a path that reads as an English
 // word (hintSplitRegexAddress). It may rewrite sp.Path, an absolute path inside
 // the root becoming relative to it.
-func load(w io.Writer, root string, sp *Spec) (b []byte, englishUnreadable, ok bool) {
+func load(w io.Writer, root string, sp *Spec, scratch []byte) (b []byte, englishUnreadable, ok bool) {
 	// An ABSOLUTE path is honoured on this surface, not joined onto the
 	// root. A plan is a document whose paths are relative by design, and
 	// apply refuses an absolute one by name — but a command-line argument
@@ -1457,7 +1517,7 @@ func load(w io.Writer, root string, sp *Spec) (b []byte, englishUnreadable, ok b
 	// could name another: #727). A directory it could open is errIsDirectory.
 	// ADR-104: a file is read whole to serve any range of it, so readCapped
 	// refuses one over the cap by its size, and bounds the read itself.
-	b, err = readCappedIn(root, full)
+	b, err = readCappedInto(root, full, scratch)
 	if errors.Is(err, regular.ErrNotRegular) {
 		fmt.Fprintf(w, "==> %s  UNREADABLE  %s\n", ShownPath(sp.Path), lines.NotRegular)
 		return nil, false, false
@@ -1503,20 +1563,22 @@ func Stdin(r io.Reader) ([]byte, error) {
 }
 
 // licensedCount is what a quiet read reports: how many lines its observations
-// license, each counted once, and how many files hold one.
+// license, each counted once, and how many files they license, even empty.
 func licensedCount(observed map[string]seen.Observation, fileLines map[string]int) (n, files int) {
 	for k, o := range observed {
 		c := fileLines[k]
 		if !o.Whole() {
-			got := map[int]bool{}
-			for _, s := range o.Spans {
-				for l := s[0]; l <= s[1]; l++ {
-					got[l] = true
-				}
+			// Different specs may repeat a path with overlapping ranges.
+			runs := make([]span, len(o.Spans))
+			for i, s := range o.Spans {
+				runs[i] = span{s[0], s[1]}
 			}
-			c = len(got)
+			c = 0
+			for _, s := range merge(runs) {
+				c += s.end - s.start + 1
+			}
 		}
-		if c > 0 {
+		if c > 0 || o.Whole() {
 			n += c
 			files++
 		}
@@ -1532,7 +1594,7 @@ func licensedCount(observed map[string]seen.Observation, fileLines map[string]in
 // after a range, is shown and counts toward the budget, and its own span is
 // served with it, so a budget no smaller than the matches serves what the read
 // without the flag serves.
-func matchBudget(ranges []Range, lines []string, opt Options, shown *int) (spans []span, taken []span, left int) {
+func matchBudget(ranges []Range, lines []string, opt Options, shown *int, trackEnds bool) (spans []span, taken []int, left int, missed []string) {
 	total := len(lines)
 	ctx := min(opt.Context, total)
 	extra := 0
@@ -1545,32 +1607,36 @@ func matchBudget(ranges []Range, lines []string, opt Options, shown *int) (spans
 	take := func(hit, s span) {
 		covered := len(core) > 0 && hit.start >= core[len(core)-1].start && hit.start <= core[len(core)-1].end+extra
 		if covered || *shown < *opt.MaxMatches {
-			if n := len(core); n > 0 && s.start <= core[n-1].end+1 && s.start >= core[n-1].start {
-				core[n-1].end = max(core[n-1].end, s.end)
-			} else {
-				core = append(core, s)
+			core = appendSpan(core, s)
+			if trackEnds {
+				taken = append(taken, hit.end)
 			}
-			taken = append(taken, hit)
 			*shown++
 			return
 		}
 		left++
 	}
 	for _, r := range ranges {
-		if r.Re != nil && r.ReEnd == nil {
+		if r.Re != nil && r.ReEnd == nil && total > 0 {
+			found := false
 			for i, l := range lines {
 				if r.Re.MatchString(l) {
+					found = true
 					take(span{i + 1, i + 1}, span{max(1, i+1-ctx), min(total, i+1+ctx)})
 				}
 			}
+			if !found {
+				missed = append(missed, r.Text)
+			}
 			continue
 		}
-		hits, _ := resolve([]Range{r}, lines, opt.Context, nil)
+		hits, miss := resolve([]Range{r}, lines, opt.Context, nil)
+		missed = append(missed, miss...)
 		for _, h := range hits {
 			take(h, h)
 		}
 	}
-	return merge(core), taken, left
+	return merge(core), taken, left, missed
 }
 
 // foldDigits is a run of digits, read as one placeholder when --fold compares lines.
@@ -1701,7 +1767,9 @@ func resolve(ranges []Range, lines []string, ctx int, b []byte) ([]span, []strin
 					// survived the first cut because the only report was gated
 					// on `!found`. Found by review of PR #146.
 					missingEnd = true
-					continue
+					// The entire suffix has no end. No later start in it
+					// can close, and this range reports the miss once.
+					break
 				}
 				spans = append(spans, span{i + 1, end})
 				found = true
@@ -1754,7 +1822,7 @@ func resolve(ranges []Range, lines []string, ctx int, b []byte) ([]span, []strin
 						end = i + 1 + r.RelEnd
 					}
 				}
-				spans = append(spans, span{max(1, i+1-ctx), min(total, end)})
+				spans = appendSpan(spans, span{max(1, i+1-ctx), min(total, end)})
 				found = true
 			}
 			if !found {
@@ -1801,25 +1869,25 @@ func resolve(ranges []Range, lines []string, ctx int, b []byte) ([]span, []strin
 	return merge(spans), missed
 }
 
+// appendSpan folds runs as a forward scan finds them. A range that starts
+// earlier stays separate until merge puts all the ranges in order.
+func appendSpan(in []span, s span) []span {
+	if n := len(in); n > 0 && s.start >= in[n-1].start && s.start <= in[n-1].end+1 {
+		in[n-1].end = max(in[n-1].end, s.end)
+		return in
+	}
+	return append(in, s)
+}
+
+// merge owns its input, which is built for this call alone.
 func merge(in []span) []span {
 	if len(in) < 2 {
 		return in
 	}
-	sorted := append([]span(nil), in...)
-	// sort.Slice, not a hand-rolled insertion sort. The hand-rolled one was
-	// O(n^2) on unsorted input — invisible in practice because spans usually
-	// arrive ascending (a pattern scan walks the file forwards), and 1.83s at
-	// 30,000 descending ranges when they do not. The stdlib is both faster and
-	// less code.
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].start < sorted[j].start })
-	out := []span{sorted[0]}
-	for _, s := range sorted[1:] {
-		last := &out[len(out)-1]
-		if s.start <= last.end+1 {
-			last.end = max(last.end, s.end)
-			continue
-		}
-		out = append(out, s)
+	sort.Slice(in, func(i, j int) bool { return in[i].start < in[j].start })
+	out := in[:1]
+	for _, s := range in[1:] {
+		out = appendSpan(out, s)
 	}
 	return out
 }
@@ -1827,14 +1895,14 @@ func merge(in []span) []span {
 // withNextLine extends each span that ends before the file does by its next
 // line, and merges the spans that then touch (ADR-161).
 func withNextLine(in []span, total int) []span {
-	out := make([]span, len(in))
-	for i, s := range in {
+	out := make([]span, 0, len(in))
+	for _, s := range in {
 		if s.end < total {
 			s.end++
 		}
-		out[i] = s
+		out = appendSpan(out, s)
 	}
-	return merge(out)
+	return out
 }
 
 // spanSize counts the lines spans cover in ls, the file already split with its

@@ -3,7 +3,6 @@ package read
 import (
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -518,7 +517,7 @@ func readBudgetWith(rd *rooted.Reader, path string, budget int64) ([]byte, error
 	if fi.Mode().IsRegular() && fi.Size() > budget {
 		return nil, errBudget
 	}
-	b, err := io.ReadAll(io.LimitReader(f, budget+1))
+	b, err := readSized(f, fi.Size(), budget, nil)
 	if err != nil {
 		return nil, err
 	}

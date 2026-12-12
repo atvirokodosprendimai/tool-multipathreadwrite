@@ -49,6 +49,7 @@ func (a *AliasIndex) File(full, path, sha string) FileEvidence {
 	e := FileEvidence{index: a, full: full, path: path, sha: sha}
 	if a != nil {
 		e.exact, e.known = a.ledger[path]
+		e.exact = e.exact.Indexed()
 	}
 	return e
 }
@@ -94,6 +95,7 @@ func (e *FileEvidence) All() (Observation, bool) {
 	if !e.loaded {
 		e.loaded = true
 		e.combined, e.found = e.combine()
+		e.combined = e.combined.Indexed()
 	}
 	return e.combined, e.found
 }

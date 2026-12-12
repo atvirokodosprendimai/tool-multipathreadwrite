@@ -17,8 +17,8 @@ import path from "node:path";
 const z = tool.schema;
 
 // CEILING bounds an mrw_read or mrw_write result in encoded characters. It sits
-// under opencode's 50 KiB truncation; a page cut anyway (the 2,000-line limit)
-// loses the close markers of its tail, and those runs cannot be acknowledged.
+// under opencode's 50 KiB truncation. For reads the plugin also identifies
+// its transport so mrw can keep the receipt within the 2,000-line limit.
 const CEILING = 40_000;
 
 // ---------------------------------------------------------------------------
@@ -76,7 +76,8 @@ async function cli(title: string, ctx: ToolContext, args: string[]) {
 // mcp calls one tool of `mrw mcp` — a single JSON-RPC tools/call on stdin —
 // and reports its content blocks. An error result says so on its first line.
 async function mcp(title: string, ctx: ToolContext, dir: string, name: string, args: Record<string, unknown>) {
-  const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } };
+  const _meta = name === "mrw_read" ? { "mrw/opencode": true } : undefined;
+  const request = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args, _meta } };
   // The binary is the session checkout's; --root names the checkout it serves.
   // MRW_MCP=on, not --enable: a binary from before ADR-170 ignores the variable
   // and serves as ever, where it would refuse an unknown flag.
@@ -156,6 +157,7 @@ const toolRead = tool({
     maxLines: z.number().int().min(0).optional().describe("Serve at most this many lines of each spec; 0 serves headers only. The rest is WITHHELD and licenses nothing."),
     maxCols: z.number().int().min(0).optional().describe("Limit long lines to a window of this many characters around the first match, or at the start. Zero keeps full lines. A shortened line cannot be acknowledged. Omit when count is true."),
     count: z.boolean().optional().describe("With grep, return matching line counts per file and a total. Serves no lines and licenses no edits."),
+    quiet: z.boolean().optional().describe("License a file or range you already know, including an empty file, without showing lines or requiring ack."),
     stat: z.boolean().optional().describe("Serve each file's header (lines, bytes, sha) and no content. Licenses nothing."),
     ifChanged: z.record(z.string(), z.string()).optional().describe(
       "Map file paths to their previous SHA-256 hashes (8–64 hex digits). The 8 digits in a read header suffice. Unchanged files return a notice with no checkpoint. Changed files are served normally. Resend this map with next_read.",
@@ -172,7 +174,7 @@ const toolRead = tool({
   },
   async execute(args, ctx) {
     const dir = args.root ?? root(ctx);
-    const call = set(args, { specs: "specs", grep: "grep", astGrep: "ast_grep", exclude: "exclude", after: "after", ack: "ack", maxLines: "max_lines", maxCols: "max_cols", count: "count", stat: "stat", ifChanged: "if_changed", filesFrom: "files_from" });
+    const call = set(args, { specs: "specs", grep: "grep", astGrep: "ast_grep", exclude: "exclude", after: "after", ack: "ack", maxLines: "max_lines", maxCols: "max_cols", count: "count", quiet: "quiet", stat: "stat", ifChanged: "if_changed", filesFrom: "files_from" });
     return mcp("mrw read", ctx, dir, "mrw_read", call);
   },
 });

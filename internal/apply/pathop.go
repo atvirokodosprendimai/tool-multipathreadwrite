@@ -226,10 +226,10 @@ func planPathOp(root, path, full string, h hunk, orig []string, existed bool, sh
 		return false
 	}
 	total := len(orig)
-	if total > 0 {
-		if _, ok := covered(h, 1, total); !ok {
-			return false
-		}
+	// Like insertion into an empty file, require evidence at 0. The range
+	// 1..0 would also accept the empty span set of a stat or missed read.
+	if _, ok := covered(h, min(1, total), total); !ok {
+		return false
 	}
 	if h.Op == "rename" {
 		raw := h.Body[0] // the destination exactly as written (ADR-069)

@@ -124,6 +124,7 @@ func hookRead(in io.Reader, rootFlag string, rootSet bool) {
 	if !rootSet && hookField(top, `cwd`, &cwd) && cwd != `` {
 		root = cwd
 	}
+	started := seen.BeginRead(root)
 	key, obs, ok := hookLicensed(root, path, content, start)
 	if !ok {
 		return
@@ -145,7 +146,7 @@ func hookRead(in io.Reader, rootFlag string, rootSet bool) {
 		fmt.Fprintf(os.Stderr, `mrw hook read: nothing recorded: the %s deadline passed before the ledger lock`+hookNewline, hookDeadline)
 		return
 	}
-	if err := seen.RecordWithin(root, map[string]seen.Observation{key: obs}, left); err != nil {
+	if err := started.RecordWithin(map[string]seen.Observation{key: obs}, left); err != nil {
 		fmt.Fprintf(os.Stderr, `mrw hook read: nothing recorded: %v`+hookNewline, err)
 	}
 }

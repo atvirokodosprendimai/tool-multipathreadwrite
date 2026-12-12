@@ -89,14 +89,11 @@ var (
 	callAckNoteShort string
 	// callCommit is what a read that was answered without an error does after the
 	// final ceiling decision: take its acknowledgements out of the pending store and
-	// record what they and a quiet read license (#741, #742). Nil otherwise.
+	// record what they and a quiet read or returned plan license (#741, #742). Nil otherwise.
 	callCommit func() *rpcError
-	// callQuiet is what a quiet read licenses, recorded by callCommit and not
-	// before: a call that ends in an error licenses nothing.
-	callQuiet map[string]seen.Observation
-	// callKeep is the acknowledged ids this call keeps pending for a retry: the
-	// serve's own checkpoints do not evict them.
-	callKeep map[string]bool
+	// callOpenCode is the bundled plugin's private transport hint. The host
+	// truncates by rendered lines as well as bytes (ADR-089).
+	callOpenCode bool
 )
 
 // ceiling is the budget an in-call measurement compares against.
@@ -120,6 +117,23 @@ type contentBlock struct {
 type callParams struct {
 	Name      string          `json:"name"`
 	Arguments json.RawMessage `json:"arguments"`
+	Meta      json.RawMessage `json:"_meta"`
+}
+
+// The plugin joins the content blocks with two newlines. Its receipt and
+// continuation need to survive the same host limit as the numbered lines.
+func fitsHost(res callToolResult) bool {
+	if !callOpenCode {
+		return true
+	}
+	n := 1
+	for i, c := range res.Content {
+		if i > 0 {
+			n += 2
+		}
+		n += strings.Count(c.Text, "\n")
+	}
+	return n <= 2000
 }
 
 // text renders one text block.
@@ -210,12 +224,12 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 	// that follows it are one transaction as far as another caller is concerned.
 	gate.Lock()
 	defer gate.Unlock()
-	callModern, callReserve, callRelease, callCtx, callAckNote, callAckNoteShort, callCommit, callQuiet, callKeep = modern, 0, release, ctx, "", "", nil, nil, nil
+	callModern, callReserve, callRelease, callCtx, callAckNote, callAckNoteShort, callCommit = modern, 0, release, ctx, "", "", nil
 	if modern {
 		callReserve = encodedSize(decorateCall(callToolResult{})) - encodedSize(callToolResult{})
 	}
 	defer func() {
-		callModern, callReserve, callRelease, callCtx, callAckNote, callAckNoteShort, callCommit, callQuiet, callKeep = false, 0, nil, context.Background(), "", "", nil, nil, nil
+		callModern, callReserve, callRelease, callCtx, callAckNote, callAckNoteShort, callCommit = false, 0, nil, context.Background(), "", "", nil
 	}()
 
 	var res callToolResult
@@ -228,6 +242,11 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 	} else {
 		switch p.Name {
 		case "mrw_read":
+			var host struct {
+				OpenCode bool `json:"mrw/opencode"`
+			}
+			callOpenCode = json.Unmarshal(p.Meta, &host) == nil && host.OpenCode
+			defer func() { callOpenCode = false }()
 			res, rpcErr = readTool(root, p.Arguments)
 		case "mrw_write":
 			res, rpcErr = writeTool(root, p.Arguments)
@@ -252,11 +271,14 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 			noted := res
 			noted.Content = append([]contentBlock(nil), res.Content...)
 			noted.Content[0].Text = note + "\n" + noted.Content[0].Text
-			if encodedSize(decorateCall(noted)) <= MaxResultChars {
+			if fitsHost(noted) && encodedSize(decorateCall(noted)) <= MaxResultChars {
 				res = noted
 				break
 			}
 		}
+	}
+	if !fitsHost(res) {
+		res = errorResult(hostLineRefusal)
 	}
 	out, oerr := withinCeiling(decorateCall(res))
 	if oerr == nil && !out.IsError && callCommit != nil {
@@ -371,29 +393,19 @@ func readTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
 		return callToolResult{}, &rpcError{Code: codeInternal, Message: "ack: " + statehint.Hint(err).Error()}
 	}
 	noteAcks(batch.unknown, batch.kept)
-	// The ids kept for a retry are not evicted by this call's own checkpoints, so
-	// the note above stays true and needs no second look at the store.
-	callKeep = map[string]bool{}
-	for _, k := range batch.kept {
-		callKeep[k.id] = true
-	}
-	res, rpcErr := serveRead(root, args)
+	res, rpcErr := serveRead(root, args, batch)
 	if rpcErr != nil || res.IsError {
 		return res, rpcErr
 	}
 	callCommit = func() *rpcError {
-		if err := batch.commitAll(root, callQuiet); err != nil {
+		if err := batch.commitAll(root, batch.extra); err != nil {
 			what := "ack: "
-			if len(callQuiet) > 0 {
+			if batch.planned {
+				what = "recording the planned lines: "
+			} else if len(batch.extra) > 0 {
 				what = "recording the licensed lines: "
 			}
 			return &rpcError{Code: codeInternal, Message: what + statehint.Hint(err).Error()}
-		}
-		// #702: a licence the ledger could not keep is refused, not reported.
-		if len(callQuiet) > 0 {
-			if err := seen.Unrecorded(root, callQuiet); err != nil {
-				return &rpcError{Code: codeInternal, Message: "recording the licensed lines: " + err.Error()}
-			}
 		}
 		return nil
 	}
@@ -401,7 +413,7 @@ func readTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
 }
 
 // serveRead is readTool without the acknowledgements.
-func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
+func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResult, *rpcError) {
 	var a readArgs
 	if name := nonUTF8Arg(args); name != "" {
 		return errorResult(nonUTF8Refusal(name)), nil
@@ -494,7 +506,7 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 		return errorResult("no_ignore without grep or ast_grep: it changes what their walk skips"), nil
 	}
 	if a.planned() {
-		return readPlan(root, a)
+		return readPlan(root, a, batch)
 	}
 	// finder names the source of the specs an index is built from, once, so no
 	// caller of matchIndex can tell the caller to resend a different one
@@ -597,8 +609,14 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	// whatever the rest would serve (firstPage pages one spec only), so it
 	// stops there: 100,000 specs held the server for over two minutes to
 	// produce a refusal it knew after a few thousand.
+	var source *read.PageSource
+	if !walked && len(a.Specs) == 1 && !a.Quiet && !a.Stat && a.MaxLines == nil {
+		if _, _, ok := openEnded(a.Specs[0]); ok {
+			source = new(read.PageSource)
+		}
+	}
 	stop := func() bool {
-		if !walked && len(specs) > 1 && cw.over {
+		if !walked && (len(specs) > 1 || source != nil) && cw.over {
 			cw.stopped = true
 		}
 		return cw.stopped
@@ -610,16 +628,16 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	// A quiet read answers with headers and a count, never a page of lines
 	// (ADR-161), so it has no first page to fall back to.
 	pageOf := func() (callToolResult, bool) {
-		if a.Quiet {
+		if source == nil {
 			return callToolResult{}, false
 		}
-		return firstPage(root, a.Specs, cw, a.MaxCols)
+		return firstPage(root, a.Specs, cw, a.MaxCols, batch, source)
 	}
 	// NextLine only here: firstPage's pages are ranges whose continuation serves
 	// the line they end on, so a page must not add it (ADR-161 Decision 10).
 	var unchanged []read.Unchanged
 	var capped int
-	observed, problems := read.Run(w, root, specs, read.Options{Numbers: true, Stat: a.Stat, MaxLines: a.MaxLines, MaxCols: a.MaxCols, Count: a.Count, Counts: counts, Stop: stop, Quiet: a.Quiet, NextLine: true, IfChanged: keyed, Unchanged: &unchanged, Capped: &capped})
+	observed, problems := read.Run(w, root, specs, read.Options{Numbers: true, Stat: a.Stat, MaxLines: a.MaxLines, MaxCols: a.MaxCols, Count: a.Count, Counts: counts, Stop: stop, Page: source, Quiet: a.Quiet, NextLine: true, IfChanged: keyed, Unchanged: &unchanged, Capped: &capped})
 	_ = w.Flush()
 
 	// A result over the declared limit is REFUSED, not truncated.
@@ -686,6 +704,15 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	// because it named ONLY the bad path, which takes the no-match branch.
 	// Found by review of #80.
 	report := capWords(cw.buf.String())
+	if !a.Quiet {
+		emptySHA := seen.SHA(nil)
+		for _, o := range observed {
+			if o.Whole() && o.SHA == emptySHA {
+				report += "-- An empty file has no checkpoint. To edit it, send mrw_read with just its path in specs and quiet: true.\n"
+				break
+			}
+		}
+	}
 	for _, p := range walkProblems {
 		report += "\n" + problemLine(p)
 	}
@@ -738,7 +765,7 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	if rpcErr != nil {
 		return callToolResult{}, rpcErr
 	}
-	if encodedSize(served) > cw.limit {
+	if encodedSize(served) > cw.limit || !fitsHost(served) {
 		// The ledger is deliberately NOT written on any of these paths: the
 		// caller is about to be handed something other than these lines, and an
 		// entry claiming otherwise licenses a write against a file they never
@@ -748,6 +775,12 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 		// degrades to a first page when one spec can carry it, and otherwise
 		// says why — with its own sentence, because "your read was too large"
 		// is not what happened here.
+		if !fitsHost(served) && !walked {
+			if page, ok := pageOf(); ok {
+				return page, nil
+			}
+			return errorResult(hostLineRefusal), nil
+		}
 		if a.Count {
 			return errorResult(cappedOverflow(a, cw, encodedSize(served), false)), nil
 		}
@@ -768,7 +801,7 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	// does, for lines the caller says it already knows.
 	if a.Quiet && len(observed) > 0 {
 		// Recorded by callCommit, with the acknowledgements, once the answer is final.
-		callQuiet = LicensedNotShown(observed)
+		batch.extra = LicensedNotShown(observed)
 		return served, nil
 	}
 
@@ -785,6 +818,15 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 			if markErr != nil {
 				return callToolResult{}, markErr
 			}
+			if !fitsHost(markedServed) {
+				if walked {
+					return matchIndex(finder, specs, walkProblems, problems-len(walkProblems), skipped, cw), nil
+				}
+				if page, ok := pageOf(); ok {
+					return page, nil
+				}
+				return errorResult(hostLineRefusal), nil
+			}
 			if encodedSize(markedServed) > cw.limit {
 				if a.Count {
 					return errorResult(cappedOverflow(a, cw, encodedSize(markedServed), false)), nil
@@ -800,23 +842,34 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 				}
 				return errorResult(renderedFitMessage(encodedSize(markedServed), cw)), nil
 			}
+			var fresh map[string]pending
 			for path, bySHA := range byPath {
 				o, ok := observationOf(observed, path)
 				if !ok || o.SHA == "" {
 					return callToolResult{}, &rpcError{Code: codeInternal, Message: "holding checkpoints: no observation for " + path}
 				}
 				spans := heldSpans(bySHA, o.SHA)
-				if len(spans) == 0 {
-					continue // every slice of it came from a version since replaced
+				if fresh == nil {
+					fresh = make(map[string]pending, max(len(byPath), len(spans)))
 				}
-				if err := hold(root, path, o.SHA, spans); err != nil {
-					// ADR-166: a content read whose checkpoints cannot be held
-					// is answered without them, as built before the markers.
-					if res := withoutCheckpoints(served, err); statehint.About(err) && encodedSize(res) <= cw.limit {
-						return res, nil
+				addPending(fresh, path, o.SHA, spans)
+			}
+			if len(fresh) > batch.available() {
+				if walked {
+					return matchIndex(finder, specs, walkProblems, problems-len(walkProblems), skipped, cw), nil
+				}
+				if a.MaxLines == nil && !a.Stat {
+					if page, ok := pageOf(); ok {
+						return page, nil
 					}
-					return callToolResult{}, &rpcError{Code: codeInternal, Message: "holding checkpoints: " + statehint.Hint(err).Error()}
 				}
+				return errorResult(fmt.Sprintf("that read needs %d checkpoints and only %d fit. Ask for fewer specs, a narrower range or a smaller max_lines", len(fresh), batch.available())), nil
+			}
+			if err := batch.hold(root, fresh); err != nil {
+				if res := withoutCheckpoints(served, err); statehint.About(err) && encodedSize(res) <= cw.limit {
+					return res, nil
+				}
+				return callToolResult{}, &rpcError{Code: codeInternal, Message: "holding checkpoints: " + statehint.Hint(err).Error()}
 			}
 			return markedServed, nil
 		}
@@ -824,6 +877,8 @@ func serveRead(root string, args json.RawMessage) (callToolResult, *rpcError) {
 
 	return served, nil
 }
+
+const hostLineRefusal = "that read exceeds OpenCode's 2,000-line limit. Ask for fewer specs, a narrower range or a smaller maxLines"
 
 // capWords names the cap the way this caller sent it. read.Run says a
 // withheld run was cut by "--max-lines", the CLI's flag, which a caller with no
@@ -2088,12 +2143,8 @@ func (c *capped) Write(p []byte) (int, error) {
 	// Always report a full write: an io.Writer that short-writes makes its
 	// caller error, and read.Run's job is not to know it is being bounded.
 	//
-	// THE TRADE this makes explicit: the refusal is cheap in MEMORY and not in
-	// TIME. read.Run keeps reading and keeps offering bytes we discard, so a
-	// 40 x 18 MB request takes seconds to refuse. Short-writing would stop it
-	// sooner and would surface inside the engine's own report as a per-file
-	// problem, which is a worse answer than a slow correct one — the caller
-	// would be told their FILE failed rather than their REQUEST was too large.
+	// An open-ended read can stop once this sample overflows. A walk
+	// still counts every problem that must appear in its index.
 	return len(p), nil
 }
 
@@ -2127,7 +2178,7 @@ func encodedTextLen(b []byte) int {
 // CLOSED range the caller has already said what it wants and mrw narrowing it
 // further would be answering a question nobody asked. maxCols cuts the page as
 // the read it pages was cut (ADR-154).
-func firstPage(root string, specs []string, cw *capped, maxCols int) (callToolResult, bool) {
+func firstPage(root string, specs []string, cw *capped, maxCols int, batch *ackBatch, source *read.PageSource) (callToolResult, bool) {
 	if len(specs) != 1 {
 		return callToolResult{}, false
 	}
@@ -2135,11 +2186,14 @@ func firstPage(root string, specs []string, cw *capped, maxCols int) (callToolRe
 	if !ok {
 		return callToolResult{}, false
 	}
-	total, err := countFileLines(root, path)
-	if err != nil || total <= 0 {
+	total := source.Len()
+	if total <= 0 || start >= total {
 		return callToolResult{}, false
 	}
-	per := cw.linesThatFit()
+	per := min(cw.linesThatFit(), total-start)
+	if callOpenCode {
+		per = min(per, 1900)
+	}
 	if per < 1 {
 		return callToolResult{}, false
 	}
@@ -2152,30 +2206,20 @@ func firstPage(root string, specs []string, cw *capped, maxCols int) (callToolRe
 			return callToolResult{}, false
 		}
 		end := start + per - 1
-		if end >= total {
-			// The remainder already fits, so there is nothing to page: this can
-			// only be reached if the estimate disagrees with the cap, and serving
-			// a "page" that is the whole rest while claiming to be partial would
-			// be a lie in the safe-looking direction.
-			return callToolResult{}, false
-		}
-		sp, err := read.ParseSpec(fmt.Sprintf("%s:%d-%d", path, start, end))
-		if err != nil {
-			return callToolResult{}, false
-		}
-		var b bytes.Buffer
-		w := bufio.NewWriter(&b)
-		observed, problems := read.Run(w, root, []read.Spec{sp}, read.Options{Numbers: true, MaxCols: maxCols})
+		sp := source.Range(start, end)
+		// A short sample can overestimate how many of the next, much
+		// longer, lines will fit. Bound the retries like the first attempt.
+		page := &capped{limit: cw.limit}
+		w := bufio.NewWriter(page)
+		observed, problems := read.Run(w, root, []read.Spec{sp}, read.Options{Numbers: true, MaxCols: maxCols, Stop: func() bool { return page.over }})
 		_ = w.Flush()
+		if page.over {
+			continue
+		}
+		b := &page.buf
 
-		// ⚠ AND IF THAT SECOND READ SERVED NOTHING, THIS IS NOT A PAGE (ADR-025).
-		// countFileLines succeeded a moment ago, so an empty `observed` here means
-		// the file stopped being readable in between — deleted, or its permissions
-		// changed. Returning a page then would fabricate a `-- PARTIAL:` notice for
-		// content nobody received, and `pagedResult` omits `isError`, so it would be
-		// the one served-nothing answer that still claimed success. Declining sends
-		// the caller down the ordinary path, which reports the real reason and flags
-		// it. Found by the Codex review of #123.
+		// A continuation is valid only for a page that actually served
+		// the promised range (ADR-025).
 		if len(observed) == 0 {
 			return callToolResult{}, false
 		}
@@ -2208,14 +2252,14 @@ func firstPage(root string, specs []string, cw *capped, maxCols int) (callToolRe
 				"-- Send specs [%q] to continue, or a narrower range of your own.\n"+
 				"-- Stopping here means you have part of this file, not the file.",
 				strings.TrimSuffix(shown, "\n"), unrecordableNameNote, start, end, total, total-end, next)
-			if res := pagedResult(report, observed, problems, next); encodedSize(res) <= ceiling() {
+			if res := pagedResult(report, observed, problems, next); encodedSize(res) <= ceiling() && fitsHost(res) {
 				return res, true
 			}
 			continue
 		}
 		var recorded func(int) bool
-		if o, ok := observationOf(observed, path); ok {
-			recorded = func(line int) bool { return o.Covers(line, line) }
+		if o, ok := observationOf(observed, sp.Path); ok {
+			recorded = recordedIn(o, true, o.SHA)
 		}
 		text, spans := interleave(b.String(), recorded)
 		next := fmt.Sprintf("%s:%d-", path, end+1)
@@ -2252,14 +2296,19 @@ func firstPage(root string, specs []string, cw *capped, maxCols int) (callToolRe
 		// checkpoints say what is pending; the receipt goes back to telling the
 		// truth about service. Eighth review of PR #132.
 		res := pagedResult(report, observed, problems, next)
-		if encodedSize(res) > ceiling() {
+		if encodedSize(res) > ceiling() || !fitsHost(res) {
 			continue
 		}
-		o, ok := observationOf(observed, path)
+		o, ok := observationOf(observed, sp.Path)
 		if !ok || o.SHA == "" {
 			return callToolResult{}, false
 		}
-		if err := hold(root, filepath.Clean(path), o.SHA, spans); err != nil {
+		if len(spans) > batch.available() {
+			continue
+		}
+		fresh := make(map[string]pending, len(spans))
+		addPending(fresh, filepath.Clean(sp.Path), o.SHA, spans)
+		if err := batch.hold(root, fresh); err != nil {
 			// ADR-166: a page whose checkpoint cannot be held is answered from
 			// its own unmarked text, its range and next_read kept, and asks for
 			// no acknowledgement it could not honour.
@@ -2315,18 +2364,9 @@ func openEnded(spec string) (path string, start int, ok bool) {
 	return spec[:i], n, true
 }
 
-// countFileLines counts the file's lines exactly as read serves them
-// (lines.Split, ADR-065). A bufio.Scanner counted "\n" only, so a CR-only file
-// was one line to the page arithmetic and several to read. It holds the file
-// while counting; firstPage reads the same file straight after, so the peak is
-// unchanged.
-//
-// ⚠ IT OPENS WHAT READ WOULD SERVE, AND ONLY THAT (ADR-108). A read that read
-// itself refused reaches here when its refusal overflows a small ceiling, and
-// this used os.ReadFile on the joined path: a FIFO blocked the server, and any
-// size was read whole. So the path is resolved inside the root, opened without
-// blocking, refused unless the descriptor is a regular file, refused by size,
-// and read through a bound.
+// countFileLines resolves the end of a dollar range in a suggested ack
+// exactly as a read numbers lines, including a CR-only file (ADR-065).
+// The same nonblocking and size checks as a read apply (ADR-108).
 func countFileLines(root, path string) (int, error) {
 	full, err := rooted.Resolve(root, path)
 	if err != nil {
@@ -2354,13 +2394,12 @@ func countFileLines(root, path string) (int, error) {
 	if int64(len(b)) > maxCountBytes {
 		return 0, fmt.Errorf("%s grew past the %d-byte limit mrw reads while it was counted", path, maxCountBytes)
 	}
-	ls, _, _ := lines.Split(string(b))
-	return len(ls), nil
+	return lines.Count(b), nil
 }
 
-// maxCountBytes is the largest file a page counts (ADR-108), read's limit; a
+// maxCountBytes is the largest file a remedy counts (ADR-108), read's limit; a
 // variable so a test can set a small one.
-var maxCountBytes int64 = 1 << 30
+var maxCountBytes = seen.MaxReadBytes
 
 // overflowMessage explains a refused read and, where it honestly can, names the
 // narrower request to make instead.
@@ -2779,7 +2818,12 @@ func matchIndex(finder string, specs []read.Spec, walkProblems []read.Problem, o
 		// so §51 passed because its fixture happened to come in two under.
 		// A record that says it "marshals and MEASURES" has to do it.
 		// Found by review of #80.
-		total := encodedSize(indexResult(b.String(), raw))
+		index := indexResult(b.String(), raw)
+		total := encodedSize(index)
+		if !fitsHost(index) && len(shown) > 1 {
+			shown = shown[:len(shown)/2]
+			continue
+		}
 		// ALWAYS KEEP AT LEAST ONE. An entry too large to fit alone would
 		// otherwise yield an empty page whose cursor names nothing, so the
 		// caller loops forever on no progress — and `shown[len(shown)-1]`
@@ -3033,13 +3077,9 @@ func staleEnd(root, path, addr string, first int) int {
 		return first
 	}
 	if strings.TrimSpace(hi) == "$" {
-		b, err := readStaleTarget(root, path)
+		n, err := countFileLines(root, path)
 		if err != nil {
 			return 0
-		}
-		n := strings.Count(string(b), "\n")
-		if len(b) > 0 && b[len(b)-1] != '\n' {
-			n++
 		}
 		return n
 	}
@@ -3048,22 +3088,6 @@ func staleEnd(root, path, addr string, first int) int {
 		return 0
 	}
 	return end
-}
-
-// readStaleTarget reads the file a stale-number refusal names, whole, up to
-// maxCountBytes, through a root held open (#727).
-func readStaleTarget(root, path string) ([]byte, error) {
-	full, err := rooted.Resolve(root, path)
-	if err != nil {
-		return nil, err
-	}
-	afterResolveFn()
-	f, _, err := rooted.OpenRead(root, full)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
-	return io.ReadAll(io.LimitReader(f, maxCountBytes+1))
 }
 
 // anySameFile reports whether path names the same file on disk as any of the

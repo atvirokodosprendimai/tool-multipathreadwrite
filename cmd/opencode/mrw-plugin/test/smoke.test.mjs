@@ -312,6 +312,46 @@ test("a generator given with a plan, or half a generator, is refused and writes 
   assert.equal(fs.readFileSync(path.join(dir, "f.txt"), "utf8"), "d\n");
 });
 
+test("every page of short lines fits the host with its continuation and checkpoints", async (t) => {
+  const count = 9_000;
+  const dir = worktree(t, { content: "x\n".repeat(count) });
+  const tl = await tools(dir);
+  let next = "f.txt";
+  let seen = 0;
+  let ids = [];
+  for (let pages = 0; next && pages < 12; pages++) {
+    const read = await tl.mrw_read.execute({ specs: [next], ack: ids }, ctx(dir));
+    assert.equal(read.metadata.isError, false, read.output.slice(0, 300));
+    const rows = read.output.split("\n");
+    assert.ok(rows.length <= 2_000, "a page returned " + rows.length + " lines");
+    assert.ok(Buffer.byteLength(read.output) <= 50 * 1024);
+    assert.doesNotMatch(read.output, /matched no checkpoint/);
+    ids = acks(read.output);
+    assert.ok(ids.length > 0);
+    for (const row of rows) {
+      const match = row.match(/^\s*(\d+)\| x$/);
+      if (match) assert.equal(Number(match[1]), ++seen);
+    }
+    next = JSON.parse(rows.at(-1)).next_read;
+  }
+  assert.ok(!next);
+  assert.equal(seen, count);
+  const write = await tl.mrw_write.execute({ plan: "@@ f.txt 9000 replace\nz\n", ack: ids, dryRun: true }, ctx(dir));
+  assert.equal(write.metadata.isError, false, write.output);
+});
+
+test("quiet can license a known empty file when there is no numbered line", async (t) => {
+  const dir = worktree(t, { content: "" });
+  const tl = await tools(dir);
+  assert.ok(tl.mrw_read.args.quiet);
+  const read = await tl.mrw_read.execute({ specs: ["f.txt"], quiet: true }, ctx(dir));
+  assert.equal(read.metadata.isError, false, read.output);
+  assert.match(read.output, /licensed 0 line\(s\) in 1 file/);
+  const write = await tl.mrw_write.execute({ plan: "@@ f.txt 0 insert-after\nz\n" }, ctx(dir));
+  assert.equal(write.metadata.isError, false, write.output);
+  assert.equal(fs.readFileSync(path.join(dir, "f.txt"), "utf8"), "z\n");
+});
+
 test("a page the host cuts licenses only the runs that arrived whole", async (t) => {
   const lines = Array.from({ length: 1000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
   const dir = worktree(t, { content: lines });

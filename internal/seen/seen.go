@@ -71,15 +71,56 @@ type Observation struct {
 	// mrw_read's receipt, which serializes observations (ADR-111).
 	Written bool     `json:"-"`
 	Shown   [][2]int `json:"-"`
+	indexed bool     // read-only snapshot with disjoint, ascending runs
 }
 
 // Whole reports whether this observation covers the entire file.
 func (o Observation) Whole() bool { return o.Spans == nil }
 
+// Indexed returns a read-only view for repeated licence queries. An
+// observation may concatenate several specs of the same file, in any order.
+// Keep nil (whole) distinct from an empty set and never sort the receipt.
+func (o Observation) Indexed() Observation {
+	if !o.indexed {
+		o.Spans = orderedRuns(o.Spans)
+		o.Shown = orderedRuns(o.Shown)
+		o.indexed = true
+	}
+	return o
+}
+
+func orderedRuns(in [][2]int) [][2]int {
+	for i, s := range in {
+		if s[1] < s[0] || i > 0 && (s[0] <= in[i-1][1] || s[0] == in[i-1][1]+1) {
+			valid := make([][2]int, 0, len(in))
+			for _, p := range in {
+				if p[1] >= p[0] {
+					valid = append(valid, p)
+				}
+			}
+			return mergeSpans(valid)
+		}
+	}
+	return in
+}
+
+// runEnd returns the last covered line of the run containing line.
+func runEnd(runs [][2]int, line int) (int, bool) {
+	i := sort.Search(len(runs), func(i int) bool { return runs[i][1] >= line })
+	if i == len(runs) || runs[i][0] > line {
+		return 0, false
+	}
+	return runs[i][1], true
+}
+
 // ServedLine reports whether line was shown to the caller in this version: a
 // read's spans, or, for a file mrw wrote, the lines read since (ADR-118).
 func (o Observation) ServedLine(line int) bool {
 	if o.Written {
+		if o.indexed {
+			_, ok := runEnd(o.Shown, line)
+			return ok
+		}
 		return Observation{Spans: o.Shown}.coversLine(line)
 	}
 	return o.Covers(line, line)
@@ -87,6 +128,23 @@ func (o Observation) ServedLine(line int) bool {
 
 // FirstUnshown is the first line of start-end the caller was not shown in this observation, or 0.
 func (obs Observation) FirstUnshown(start, end int) int {
+	if obs.indexed {
+		if end < start || (!obs.Written && obs.Whole()) {
+			return 0
+		}
+		runs := obs.Spans
+		if obs.Written {
+			runs = obs.Shown
+		}
+		last, ok := runEnd(runs, start)
+		if !ok {
+			return start
+		}
+		if last < end {
+			return last + 1
+		}
+		return 0
+	}
 	for l := start; l <= end; l++ {
 		if !obs.ServedLine(l) {
 			return l
@@ -98,12 +156,13 @@ func (obs Observation) FirstUnshown(start, end int) int {
 // Covers reports whether every line in [start,end] was served. A whole-file
 // observation covers everything, and an empty span set covers nothing.
 func (o Observation) Covers(start, end int) bool {
-	if o.Whole() {
+	if o.Whole() || end < start {
 		return true
 	}
-	// A range whose end precedes its start iterates zero times below and is
-	// covered trivially. That is left to the loop rather than special-cased,
-	// so nothing here has to claim which caller produces such a range.
+	if o.indexed {
+		last, ok := runEnd(o.Spans, start)
+		return ok && last >= end
+	}
 	for line := start; line <= end; line++ {
 		if !o.coversLine(line) {
 			return false
@@ -714,19 +773,38 @@ func Forget(root string) (int, error) {
 // held under an exclusive lock on seen.lock, so N concurrent CLI processes
 // keep N entries. The format is unchanged.
 func Record(root string, obs map[string]Observation) error {
-	if len(obs) == 0 {
-		return nil
+	return Read{root: root}.Record(obs)
+}
+
+// Record commits the observations of one answer in order, in one ledger save.
+// An acknowledged read and a generated plan can both name the same path.
+func (r Read) Record(sets ...map[string]Observation) error {
+	return r.record(sets, nil)
+}
+
+// RecordQuiet commits a quiet read with any acknowledgements. Since the
+// caller only gets a licence, check it before publishing either set (#702).
+func (r Read) RecordQuiet(ack, quiet map[string]Observation) error {
+	return r.record([]map[string]Observation{ack, quiet}, quiet)
+}
+
+func (r Read) record(sets []map[string]Observation, required map[string]Observation) error {
+	for _, obs := range sets {
+		if len(obs) != 0 {
+			if beforeLock != nil {
+				beforeLock()
+			}
+			return withLock(r.root, func() error { return r.merged(sets, required) })
+		}
 	}
-	if beforeLock != nil {
-		beforeLock()
-	}
-	return withLock(root, merged(root, obs))
+	return nil
 }
 
 // RecordWithin is Record for a caller that must not wait: the ledger lock is
 // tried for wait, and a *state.LockTimeoutError comes back with nothing recorded
 // (ADR-191, a host's hook runs once per host read).
-func RecordWithin(root string, obs map[string]Observation, wait time.Duration) error {
+func (r Read) RecordWithin(obs map[string]Observation, wait time.Duration) error {
+	root := r.root
 	if len(obs) == 0 {
 		return nil
 	}
@@ -736,24 +814,30 @@ func RecordWithin(root string, obs map[string]Observation, wait time.Duration) e
 		return err
 	}
 	defer release()
-	return merged(root, obs)()
+	return r.merged([]map[string]Observation{obs}, nil)
 }
 
 // merged is the load-merge-save both Records run under the ledger lock.
-func merged(root string, obs map[string]Observation) func() error {
-	return func() error {
-		// ADR-150: a newer mrw's ledger is never written over, so this read
-		// records nothing.
-		if _, newer, err := Newer(root); err == nil && newer {
-			return nil
-		}
-		top, prefix := state.Checkout(root)
-		l, err := loadAll(top)
-		if err != nil {
-			return ledgerNotRead(err)
-		}
+func (r Read) merged(sets []map[string]Observation, required map[string]Observation) error {
+	root := r.root
+	// ADR-150: a newer mrw's ledger is never written over, so this read
+	// records nothing.
+	if _, newer, err := Newer(root); err == nil && newer {
+		return Unrecorded(root, required)
+	}
+	top, prefix := state.Checkout(root)
+	l, err := loadAll(top)
+	if err != nil {
+		return ledgerNotRead(err)
+	}
+	changed := r.changed()
+	var hasher FileHasher
+	for _, obs := range sets {
 		for path, o := range obs {
 			k := storedKey(prefix, path)
+			if changed && l[k].SHA != o.SHA && !r.current(path, o.SHA, &hasher) {
+				continue
+			}
 			nr := merge(l[k], o)
 			// #721: a record that outgrew the bound is left out by save, and with
 			// it every licence the file already held. Spans cannot be coalesced
@@ -764,8 +848,13 @@ func merged(root string, obs map[string]Observation) func() error {
 			}
 			l[k] = nr
 		}
-		return save(top, l)
 	}
+	if required != nil {
+		if err := missingLicences(l, prefix, required, licensedPaths(required)); err != nil {
+			return err
+		}
+	}
+	return save(top, l)
 }
 
 func withLock(root string, fn func() error) error {
@@ -943,10 +1032,10 @@ func mergeSpans(in [][2]int) [][2]int {
 		return [][2]int{}
 	}
 	sort.Slice(in, func(i, j int) bool { return in[i][0] < in[j][0] })
-	out := [][2]int{in[0]}
+	out := in[:1]
 	for _, s := range in[1:] {
 		last := &out[len(out)-1]
-		if s[0] <= last[1]+1 {
+		if s[0] <= last[1] || s[0] == last[1]+1 {
 			if s[1] > last[1] {
 				last[1] = s[1]
 			}
@@ -1085,6 +1174,17 @@ func (e *OmittedError) Error() string {
 	return msg
 }
 
+func licensedPaths(obs map[string]Observation) []string {
+	paths := make([]string, 0, len(obs))
+	for p, o := range obs {
+		if o.Whole() || len(o.Spans) > 0 {
+			paths = append(paths, p)
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
 // Unrecorded checks, after a Record of obs, that the ledger holds every path
 // obs licensed at least one line of, at the SHA obs gave, and returns an
 // *OmittedError naming those it does not. save leaves out a record it cannot
@@ -1094,18 +1194,12 @@ func (e *OmittedError) Error() string {
 // instead, asks (#702). A path with no licensed line is not asked about. A
 // ledger a newer mrw wrote is left as it is, and so is not judged.
 func Unrecorded(root string, obs map[string]Observation) error {
-	paths := make([]string, 0, len(obs))
-	for p, o := range obs {
-		if o.Whole() || len(o.Spans) > 0 {
-			paths = append(paths, p)
-		}
-	}
+	paths := licensedPaths(obs)
 	// Nothing licensed, nothing to ask about, not even a ledger that cannot be
 	// read: the read's own exit stands (Codex on #718).
 	if len(paths) == 0 {
 		return nil
 	}
-	sort.Strings(paths)
 	// A newer mrw's ledger is left as it is, so nothing this read licensed was
 	// recorded (ADR-150); a licence-only read says so instead of claiming it.
 	if w, newer, err := Newer(root); err == nil && newer {
@@ -1116,12 +1210,17 @@ func Unrecorded(root string, obs map[string]Observation) error {
 	if err != nil {
 		return ledgerNotRead(err)
 	}
+	return missingLicences(l, prefix, obs, paths)
+}
+
+// Test the same limits as save, even when l is a prospective ledger.
+func missingLicences(l Ledger, prefix string, obs map[string]Observation, paths []string) error {
 	var om OmittedError
 	for _, p := range paths {
 		o := obs[p]
 		k := storedKey(prefix, p)
 		r, held := l[k]
-		if held && r.SHA == o.SHA && covers(r, o) {
+		if held && r.SHA == o.SHA && Recordable(k) && recordSize(k, r) <= maxRecordBytes && covers(r, o) {
 			continue
 		}
 		switch {

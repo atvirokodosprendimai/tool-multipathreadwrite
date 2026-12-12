@@ -33,12 +33,10 @@ package mcp
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -391,10 +389,11 @@ func markServed(report string, observed map[string]seen.Observation) (string, ma
 			if byPath[p] == nil {
 				byPath[p] = map[string]map[string][2]int{}
 			}
-			if byPath[p][sl.sha] == nil {
-				byPath[p][sl.sha] = map[string][2]int{}
+			if first := byPath[p][sl.sha]; first != nil {
+				maps.Copy(first, spans)
+			} else {
+				byPath[p][sl.sha] = spans
 			}
-			maps.Copy(byPath[p][sl.sha], spans)
 		}
 	}
 	// A slice interleave declined to mark (ADR-108: bytes that are not valid
@@ -413,10 +412,14 @@ func markServed(report string, observed map[string]seen.Observation) (string, ma
 // slice served from the version whose sha the observation names, merged, and
 // none from a version a writer replaced between specs — those lines are not
 // what the file holds now. bySHA is keyed by the header's sha prefix.
+// The caller only reads the result, so a single version needs no copy.
 func heldSpans(bySHA map[string]map[string][2]int, sha string) map[string][2]int {
 	held := map[string][2]int{}
 	for prefix, spans := range bySHA {
 		if prefix != "" && strings.HasPrefix(sha, prefix) {
+			if len(bySHA) == 1 {
+				return spans
+			}
 			maps.Copy(held, spans)
 		}
 	}
@@ -429,6 +432,7 @@ func recordedIn(o seen.Observation, found bool, sha string) func(int) bool {
 	if !found || sha == "" || !strings.HasPrefix(o.SHA, sha) {
 		return nil
 	}
+	o = o.Indexed()
 	return func(line int) bool { return o.Covers(line, line) }
 }
 
@@ -462,37 +466,30 @@ func observationOf(observed map[string]seen.Observation, path string) (seen.Obse
 	return seen.Observation{}, false
 }
 
-// hold files served spans as pending, keyed by checkpoint, against the file
-// whose lines they bracketed (ADR-039). It writes no ledger entry: that is
-// the whole point, and TestAPendingRecordReachesNoLedger pins it.
-func hold(root, path, sha string, spans map[string][2]int) error {
-	if len(spans) == 0 || path == "" {
+// New checkpoints share one pending-store update across every file. When
+// there are also acks, consume and replace them in the same locked update.
+// A plain serve saves here so ADR-166 can still answer without checkpoints.
+func (b *ackBatch) hold(root string, fresh map[string]pending) error {
+	if len(fresh) == 0 {
 		return nil
 	}
-	if sha == "" {
-		return fmt.Errorf("empty sha for %s", path)
+	b.fresh = fresh
+	if len(b.byVersion) != 0 {
+		return nil
 	}
-	release, err := state.Hold(root, pendingLock)
-	if err != nil {
-		return err
+	err := b.commitAll(root, nil)
+	b.fresh = nil
+	return err
+}
+
+func (b *ackBatch) available() int {
+	return max(0, maxPending-len(b.kept))
+}
+
+func addPending(fresh map[string]pending, path, sha string, spans map[string][2]int) {
+	for id, sp := range spans {
+		fresh[id] = pending{Path: path, SHA: sha, Start: sp[0], End: sp[1]}
 	}
-	defer release()
-	store, err := loadPending(root)
-	if err != nil {
-		return err
-	}
-	var seq int64
-	for _, p := range store {
-		if p.Seq > seq {
-			seq = p.Seq
-		}
-	}
-	for ck, sp := range spans {
-		seq++
-		store[ck] = pending{Path: path, SHA: sha, Start: sp[0], End: sp[1], Seq: seq}
-	}
-	evict(store)
-	return savePending(root, store)
 }
 
 // keptAck is an acknowledged checkpoint promoteAcks did not consume because the
@@ -572,6 +569,10 @@ type ackGroup struct {
 // changed until commit, which runs only once the call has been answered without
 // an error (#741). kept is known at once, so the answer can name it (#733).
 type ackBatch struct {
+	started   seen.Read
+	fresh     map[string]pending
+	extra     map[string]seen.Observation // quiet read or plan, licensed but not shown
+	planned   bool
 	byVersion map[ackKey]*ackGroup
 	unknown   []string  // ids that matched nothing
 	kept      []keptAck // ids whose file could not be read just now: they stay pending
@@ -593,16 +594,20 @@ type ackBatch struct {
 // failed for any other reason (a permission, a descriptor limit) says nothing
 // about the version: the id is kept, and returned in kept (#733).
 func prepareAcks(root string, acks []string) (*ackBatch, error) {
-	b := &ackBatch{byVersion: map[ackKey]*ackGroup{}}
+	b := &ackBatch{started: seen.BeginRead(root), byVersion: map[ackKey]*ackGroup{}}
 	if len(acks) == 0 {
 		return b, nil
 	}
-	release, err := state.Hold(root, pendingLock)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	store, err := loadPending(root)
+	// Only the snapshot needs the lock. Hashing the files can take much
+	// longer. commitAll reloads the store and checks each id under the lock.
+	store, err := func() (map[string]pending, error) {
+		release, err := state.Hold(root, pendingLock)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		return loadPending(root)
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -637,8 +642,22 @@ func prepareAcks(root string, acks []string) (*ackBatch, error) {
 		g.spans = append(g.spans, [2]int{p.Start, p.End})
 		g.ids = append(g.ids, ck)
 	}
+	// Check a path once even when the caller holds several versions of
+	// it. Two reads with a file replacement between them could make both
+	// groups current and merge lines from two versions into one licence.
+	type digest struct {
+		sha string
+		err error
+	}
+	checked := make(map[string]digest)
+	var hasher seen.FileHasher
 	for k, g := range b.byVersion {
-		sha, serr := currentSHA(root, k.path)
+		v, ok := checked[k.path]
+		if !ok {
+			v.sha, v.err = currentSHAWith(root, k.path, &hasher)
+			checked[k.path] = v
+		}
+		sha, serr := v.sha, v.err
 		switch {
 		case serr != nil && transientRead(serr):
 			g.keep = true
@@ -653,87 +672,76 @@ func prepareAcks(root string, acks []string) (*ackBatch, error) {
 	return b, nil
 }
 
-// consume takes the acknowledged ids out of the pending store, except those prepare
-// kept, and saves it. It runs BEFORE any ledger record: a save that fails grants
-// nothing (#742). It returns the observations to record, each the acknowledged
-// span of a version prepare saw on disk and nothing else.
-//
-// ⚠ ONLY THE VERSION ON DISK IS RECORDED, and the rest are dropped.
-//
-// An earlier cut recorded one observation per version by ranging over a map.
-// seen.merge REPLACES the observation when the SHA differs, so the last
-// iteration won — and map order is random, which meant a STALE
-// acknowledgement could overwrite a current, valid licence and consume both
-// ids doing it. Found by the review of PR #132.
-//
-// A span acknowledged against a version that is no longer on disk cannot
-// license anything anyway: the ledger's own SHA check refuses it. Dropping
-// it is what it already meant, done deterministically.
-func (b *ackBatch) consume(root string) (map[string]seen.Observation, error) {
-	if len(b.byVersion) == 0 {
-		return nil, nil
+// commitAll holds pendingLock before the ledger lock (ADR-085). Save the
+// pending changes first so a failed save grants nothing (#742). If the
+// ledger fails, put the ids back before another process can use the store.
+func (b *ackBatch) commitAll(root string, extra map[string]seen.Observation) error {
+	record := func(ack map[string]seen.Observation) error {
+		if !b.planned && len(extra) > 0 {
+			return b.started.RecordQuiet(ack, extra)
+		}
+		return b.started.Record(ack, extra)
+	}
+	if len(b.byVersion) == 0 && len(b.fresh) == 0 {
+		return record(nil)
 	}
 	release, err := state.Hold(root, pendingLock)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer release()
 	store, err := loadPending(root)
 	if err != nil {
-		return nil, err
-	}
-	obs := map[string]seen.Observation{}
-	consumed := false
-	for k, g := range b.byVersion {
-		if g.keep {
-			continue
-		}
-		if g.record {
-			obs[k.path] = seen.Observation{SHA: k.sha, Spans: g.spans}
-		}
-		for _, id := range g.ids {
-			delete(store, id)
-		}
-		consumed = true
-	}
-	if !consumed {
-		return nil, nil
-	}
-	if err := savePending(root, store); err != nil {
-		return nil, err
-	}
-	return obs, nil
-}
-
-// commitAll is consume, then one ledger record of the acknowledged spans and of
-// extra (a quiet read's licences), as one Record when no path is in both, so a
-// failure leaves none of them. When a path is in both the two are recorded one
-// after the other.
-func (b *ackBatch) commitAll(root string, extra map[string]seen.Observation) error {
-	obs, err := b.consume(root)
-	if err != nil {
 		return err
 	}
-	both := false
-	for p := range extra {
-		if _, dup := obs[p]; dup {
-			both = true
+	// A plain read only adds checkpoints. There is no ledger write to undo.
+	var original map[string]pending
+	if len(b.byVersion) != 0 || len(extra) != 0 {
+		original = maps.Clone(store)
+	}
+	obs := map[string]seen.Observation{}
+	keep := map[string]bool{}
+	for k, g := range b.byVersion {
+		for i, id := range g.ids {
+			if g.keep {
+				keep[id] = true
+				continue
+			}
+			p, ok := store[id]
+			// A concurrent promotion or forget may already have consumed it.
+			if !ok || p.Path != k.path || p.SHA != k.sha || g.spans[i] != [2]int{p.Start, p.End} {
+				continue
+			}
+			delete(store, id)
+			// Only the version prepare saw on disk contributes spans. Never
+			// combine a previous version's lines with a current digest.
+			if g.record {
+				o := obs[k.path]
+				o.SHA = k.sha
+				o.Spans = append(o.Spans, g.spans[i])
+				obs[k.path] = o
+			}
 		}
 	}
-	if both {
-		if err := seen.Record(root, obs); err != nil {
+	changed := len(original) != len(store) || len(b.fresh) > 0
+	if changed {
+		if len(b.fresh) > b.available() {
+			return errors.New("too many checkpoints for one answer")
+		}
+		insertPending(store, b.fresh, keep)
+		if err := savePending(root, store); err != nil {
 			return err
 		}
-		return seen.Record(root, extra)
 	}
-	all := map[string]seen.Observation{}
-	for p, o := range obs {
-		all[p] = o
+	if err := record(obs); err != nil {
+		if changed {
+			if undo := savePending(root, original); undo != nil {
+				return fmt.Errorf("%w; could not restore checkpoints: %w; read those lines again", err, undo)
+			}
+		}
+		return err
 	}
-	for p, o := range extra {
-		all[p] = o
-	}
-	return seen.Record(root, all)
+	return nil
 }
 
 // promoteAcks is prepareAcks and commitAll at once, for a call that has nothing to
@@ -747,25 +755,35 @@ func promoteAcks(root string, acks []string) (unknown []string, kept []keptAck, 
 	return b.unknown, b.kept, b.commitAll(root, nil)
 }
 
-// evict drops the oldest entries once the store passes maxPending, never one the
-// call is keeping for a retry (callKeep, #742): the store may stay over the
-// bound by that many until the next call.
-func evict(store map[string]pending) {
-	if len(store) <= maxPending {
+// Reserve the entire answer before assigning sequences. Evict old entries
+// only, never a new span or an id the caller was told to retry (#742).
+func insertPending(store, fresh map[string]pending, keep map[string]bool) {
+	if len(fresh) == 0 {
 		return
 	}
-	keys := make([]string, 0, len(store))
-	for k := range store {
-		keys = append(keys, k)
+	if len(store)+len(fresh) > maxPending {
+		keys := make([]string, 0, len(store))
+		for id := range store {
+			if !keep[id] {
+				keys = append(keys, id)
+			}
+		}
+		sort.Slice(keys, func(i, j int) bool { return store[keys[i]].Seq < store[keys[j]].Seq })
+		for _, id := range keys {
+			if len(store)+len(fresh) <= maxPending {
+				break
+			}
+			delete(store, id)
+		}
 	}
-	sort.Slice(keys, func(i, j int) bool { return store[keys[i]].Seq < store[keys[j]].Seq })
-	for _, k := range keys {
-		if len(store) <= maxPending {
-			break
-		}
-		if !callKeep[k] {
-			delete(store, k)
-		}
+	var seq int64
+	for _, p := range store {
+		seq = max(seq, p.Seq)
+	}
+	for id, p := range fresh {
+		seq++
+		p.Seq = seq
+		store[id] = p
 	}
 }
 
@@ -802,7 +820,7 @@ func loadPending(root string) (map[string]pending, error) {
 		return nil, err
 	}
 	store := map[string]pending{}
-	if err := json.Unmarshal(b, &store); err != nil {
+	if err := json.Unmarshal(b, &store); err != nil || store == nil {
 		// A pending store that will not parse licenses nothing, which is the
 		// safe direction: the caller re-reads. Not an error to the caller.
 		return map[string]pending{}, nil //nolint:nilerr // an unparsable store licenses nothing (above)
@@ -848,9 +866,13 @@ func ForgetPending(root string) error {
 // The file is streamed into the hash, never held whole (ADR-107): a file grown
 // after its read would otherwise be read into memory at any size.
 func currentSHA(root, path string) (string, error) {
+	return currentSHAWith(root, path, new(seen.FileHasher))
+}
+
+func currentSHAWith(root, path string, hasher *seen.FileHasher) (string, error) {
 	// ADR-108: opened without blocking and refused unless it is still a
 	// regular file — a FIFO swapped in after the read blocked a plain open,
-	// under the pending-store lock, and a device streams for ever. ADR-109 made
+	// and a device streams for ever. ADR-109 made
 	// that one function, regular.Open, which passes a directory back.
 	full, err := rooted.Resolve(root, filepath.FromSlash(path))
 	if err != nil {
@@ -868,9 +890,5 @@ func currentSHA(root, path string) (string, error) {
 	if !fi.Mode().IsRegular() {
 		return "", fmt.Errorf("%s is no longer a regular file", path)
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hasher.ReadSHA(f, fi.Size())
 }
