@@ -150,7 +150,11 @@ func TestBudgetStopsTheChild(t *testing.T) {
 func TestCellRejectsSuccessWithTheWrongBytes(t *testing.T) {
 	r, w, raw := testCell(t)
 	w.verify = func() error { return errors.New("wrong bytes") }
-	if err := r.cell(w); err == nil || !strings.Contains(raw.String(), "wrong bytes") {
+	if err := r.cell(w); err == nil {
+		t.Fatalf("unverified result accepted: %s", raw)
+	}
+	var row map[string]any
+	if err := json.Unmarshal(raw.Bytes(), &row); err != nil || row["exit"] != float64(0) || row["valid"] != false || row["invalid"] != "wrong bytes" {
 		t.Fatalf("unverified result: %v, raw %s", err, raw)
 	}
 }

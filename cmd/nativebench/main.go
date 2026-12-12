@@ -205,7 +205,12 @@ func (r *runner) cell(w workload) (err error) {
 			}
 			if i >= 0 {
 				s.Run, s.Load = i, load
-				if err := r.raw.Encode(s); err != nil {
+				// A zero exit can still mean the wrong bytes. Preserve the reason
+				// and give consumers the same verdict used to stop this cell.
+				if err := r.raw.Encode(struct {
+					sample
+					Valid bool `json:"valid"`
+				}{s, s.Invalid == ""}); err != nil {
 					return err
 				}
 				r.samples = append(r.samples, s)
