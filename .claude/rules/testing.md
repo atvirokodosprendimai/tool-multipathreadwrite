@@ -6,6 +6,9 @@ paths:
 
 # Tests: a green test that never reached the defect is the failure mode here
 
+For Go regressions, flaky deadlines and performance measurements, use the
+[project testing skill](../skills/mrw-testing/SKILL.md) with the fixture rules below.
+
 ## A fixture must reach the bug, not resemble the report
 
 A regression test built from a bug report can pass without executing the broken path. Prove it by

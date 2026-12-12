@@ -37,18 +37,6 @@ func runBin(t *testing.T, bin string, env []string, args ...string) (string, str
 	return so.String(), se.String(), code
 }
 
-func buildMrw(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "mrw")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
-	}
-	return bin
-}
-
 // receiptField is the text after "key: " on the receipt line that starts with it.
 func receiptField(out, key string) string {
 	for _, l := range strings.Split(out, "\n") {

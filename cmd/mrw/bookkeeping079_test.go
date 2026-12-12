@@ -1,18 +1,18 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/authoring"
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/seen"
 )
 
-// ADR-079. `mrw seen` loaded the ledger without its lock, and save empties the
-// file to rewrite it, so a `mrw seen` beside a writer could print a ledger with
-// nothing in it. It reads under the lock, as a writer's snapshot does.
+// ADR-079. Each batch races a writer and then checks its update through the CLI.
 func TestSeenNeverPrintsAHalfSavedLedger(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
@@ -20,25 +20,51 @@ func TestSeenNeverPrintsAHalfSavedLedger(t *testing.T) {
 	if err := seen.Record(root, obs); err != nil {
 		t.Fatal(err)
 	}
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				_ = seen.Record(root, obs)
+	var writes sync.WaitGroup
+	defer writes.Wait()
+	for batch := range 40 {
+		path := fmt.Sprintf("change-%d.txt", batch)
+		writes.Go(func() {
+			if err := seen.Record(root, map[string]seen.Observation{path: {SHA: "2"}}); err != nil {
+				t.Errorf("rewrite %d: %v", batch, err)
+			}
+		})
+		for i := range 10 {
+			if i == 9 {
+				writes.Wait()
+			}
+			out, code := runIn(t, root, "seen")
+			if code != 0 || !strings.Contains(out, "a.txt") || (i == 9 && !strings.Contains(out, path)) {
+				t.Fatalf("seen %d/%d (exit %d):\n%s", batch, i, code, out)
 			}
 		}
-	}()
-	defer func() { close(stop); <-done }()
-	for i := 0; i < 400; i++ {
-		out, code := runIn(t, root, "seen")
-		if code != 0 || !strings.Contains(out, "a.txt") {
-			t.Fatalf("run %d: `mrw seen` printed a ledger without a.txt (exit %d):\n%s", i, code, out)
-		}
+	}
+}
+
+// Atomic replacement can hide a missing read lock in the concurrent test.
+// Keep the ledger readable and make only its lock unavailable.
+func TestSeenRefusesAnUnlockedSnapshot(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	if err := seen.Record(root, map[string]seen.Observation{"a.txt": {SHA: "1"}}); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := seen.Dir(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock := filepath.Join(dir, seen.Name+".lock")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if l, err := seen.Load(root); err != nil || l["a.txt"].SHA != "1" {
+		t.Fatalf("unlocked control: %v, %v", l, err)
+	}
+	if out, code := runIn(t, root, "seen"); code != 2 || !strings.Contains(out, seen.Name+".lock") || strings.Contains(out, "a.txt") {
+		t.Fatalf("seen without its lock (exit %d):\n%s", code, out)
 	}
 }
 

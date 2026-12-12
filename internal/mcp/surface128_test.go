@@ -82,42 +82,51 @@ func TestAnAckNoteStaysWithItsCallWhenCallsOverlap(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the check is a POSIX shell line")
 	}
-	ackWrite := func(id float64, plan string, ack []any) map[string]any {
-		args := map[string]any{"plan": plan}
+	ackWrite := func(id float64, plan string, ack []any, check bool) map[string]any {
+		args := map[string]any{"plan": plan, "check": check}
 		if ack != nil {
 			args["ack"] = ack
 		}
 		return map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": "mrw_write", "arguments": args}}
 	}
-	text0 := func(m map[string]any) string {
-		res, _ := m["result"].(map[string]any)
-		c, _ := res["content"].([]any)
-		if len(c) == 0 {
-			return ""
+	// Serve admits the next call only after the first has answered or
+	// released the gate for Verify. Hold that check until answer 2 arrives.
+	overlap := func(ack []any, second map[string]any) (map[string]any, map[string]any) {
+		t.Helper()
+		root := checkTree113(t, `{"check":"i=0; while [ ! -f release ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; test -f release"}`)
+		ps := startServe(t, root)
+		ps.send(t, ackWrite(1, goEdit113, ack, true))
+		ps.send(t, second)
+		lines := ps.until(t, 2)
+		if idAt(lines, 1) >= 0 {
+			t.Fatalf("the first write answered before the second call: %v", lines)
 		}
-		b, _ := c[0].(map[string]any)
-		s, _ := b["text"].(string)
-		return s
+		if err := os.WriteFile(filepath.Join(root, "release"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := lines[idAt(lines, 2)]["result"].(map[string]any)
+		lines = ps.until(t, 1)
+		a, _ := lines[idAt(lines, 1)]["result"].(map[string]any)
+		chk, _ := structured(t, a)["check"].(map[string]any)
+		if chk["ran"] != true || chk["exit_code"] != float64(0) {
+			t.Fatalf("the first check did not run to release: %v", a)
+		}
+		return a, b
 	}
-	ps := startServe(t, checkTree113(t, `{"check":"sleep 2"}`))
-	ps.send(t, ackWrite(1, goEdit113, []any{"bogusA"}))
-	time.Sleep(500 * time.Millisecond)
-	ps.send(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "mrw_read", "arguments": map[string]any{"specs": []any{"notes.md"}}}})
-	lines := ps.until(t, 1, 2)
-	if a := text0(lines[idAt(lines, 1)]); !strings.Contains(a, "bogusA") {
-		t.Errorf("a read during the write's check cleared the write's note: %.200q", a)
+	a, b := overlap([]any{"bogusA"}, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": map[string]any{"name": "mrw_read", "arguments": map[string]any{"specs": []any{"notes.md"}}}})
+	if s := firstText(t, a); !strings.Contains(s, "bogusA") {
+		t.Errorf("a read during the write's check cleared the write's note: %.200q", s)
+	}
+	if s := firstText(t, b); !strings.Contains(s, "# notes") || strings.Contains(s, "bogusA") {
+		t.Errorf("the read did not return its own content: %.200q", s)
 	}
 
-	ps = startServe(t, checkTree113(t, `{"check":"sleep 2"}`))
-	ps.send(t, ackWrite(1, goEdit113, nil))
-	time.Sleep(500 * time.Millisecond)
-	ps.send(t, ackWrite(2, "@@ a.go 2 replace anchor=\"func A\"\nfunc A() { _ = 2 }\n", []any{"bogusB"}))
-	lines = ps.until(t, 1, 2)
-	if a := text0(lines[idAt(lines, 1)]); strings.Contains(a, "bogusB") {
-		t.Errorf("the first write's answer carries the second write's note: %.200q", a)
+	a, b = overlap(nil, ackWrite(2, "@@ a.go 2 replace anchor=\"func A\"\nfunc A() { _ = 2 }\n", []any{"bogusB"}, false))
+	if s := firstText(t, a); strings.Contains(s, "bogusB") {
+		t.Errorf("the first write's answer carries the second write's note: %.200q", s)
 	}
-	if b := text0(lines[idAt(lines, 2)]); !strings.Contains(b, "bogusB") {
-		t.Errorf("the second write's note is missing: %.200q", b)
+	if s := firstText(t, b); structured(t, b)["applied"] != true || !strings.Contains(s, "bogusB") {
+		t.Errorf("the second write did not apply with its own note: %.200q", s)
 	}
 }
 
