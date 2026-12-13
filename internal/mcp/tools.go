@@ -240,18 +240,23 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 	if msg := undeclaredRefusal(p.Name, p.Arguments); msg != "" {
 		res = errorResult(msg)
 	} else {
-		switch p.Name {
-		case "mrw_read":
+		// ADR-219: the call's root, from the served roots only; a refusal
+		// leaves through the same funnel, before anything is served.
+		r, refusal := callRoot(root, p.Arguments)
+		switch {
+		case p.Name != "mrw_read" && p.Name != "mrw_write":
+			return callToolResult{}, &rpcError{Code: codeInvalidParams, Message: "unknown tool: " + p.Name}
+		case refusal != "":
+			res = errorResult(refusal)
+		case p.Name == "mrw_read":
 			var host struct {
 				OpenCode bool `json:"mrw/opencode"`
 			}
 			callOpenCode = json.Unmarshal(p.Meta, &host) == nil && host.OpenCode
 			defer func() { callOpenCode = false }()
-			res, rpcErr = readTool(root, p.Arguments)
-		case "mrw_write":
-			res, rpcErr = writeTool(root, p.Arguments)
+			res, rpcErr = readTool(r, p.Arguments)
 		default:
-			return callToolResult{}, &rpcError{Code: codeInvalidParams, Message: "unknown tool: " + p.Name}
+			res, rpcErr = writeTool(r, p.Arguments)
 		}
 	}
 	if rpcErr != nil {
@@ -368,6 +373,9 @@ type readArgs struct {
 	// in one line. A JSON object repeats no key, so two guards on one file can
 	// only differ in spelling, and read.ResolveGuards judges those.
 	IfChanged map[string]string `json:"if_changed"`
+	// Root names the root the call runs in (ADR-219); callToolCtx reads it
+	// before dispatch, so the tool runs already inside it.
+	Root string `json:"root"`
 	// has is which arguments the call sent, apart from their values.
 	has map[string]bool `json:"-"`
 }
@@ -990,6 +998,8 @@ type writeArgs struct {
 	// Paths are the root-relative files and directories the walk starts at; none
 	// walks the whole root, as the CLI's paths do.
 	Paths []string `json:"paths"`
+	// Root, as readArgs.Root (ADR-219).
+	Root string `json:"root"`
 }
 
 // writeTool applies a plan through apply.Apply and returns the same Result the

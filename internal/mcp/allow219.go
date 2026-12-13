@@ -1,0 +1,120 @@
+package mcp
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/rooted"
+)
+
+// AllowedRoots are the directories the launcher allowed beside the primary
+// root (ADR-219), each absolute and a directory when the server started. A call
+// names one with the `root` argument; nothing a caller sends can add to it.
+var AllowedRoots []string
+
+// Drop is an allow-list entry the launcher wrote that names no directory on
+// this machine, with the reason, for the startup line.
+type Drop struct {
+	Entry  string
+	Reason string
+}
+
+// varName matches $NAME and ${NAME}, the forms os.Expand expands.
+var varName = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
+
+// ResolveAllowed expands each entry's $VAR and ${VAR} with lookup and keeps the
+// entries that then name an absolute directory, cleaned, in order and once
+// each. An entry whose variable is unset or empty, that is not absolute after
+// expansion, or that is not a directory is dropped with its reason: one
+// machine's launcher config names directories another machine may not have,
+// and the server must start on both.
+func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]string, []Drop) {
+	var kept []string
+	var dropped []Drop
+	for _, entry := range entries {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		var unset []string
+		for _, m := range varName.FindAllStringSubmatch(entry, -1) {
+			if v, ok := lookup(m[1]); !ok || v == "" {
+				unset = append(unset, m[1])
+			}
+		}
+		if len(unset) > 0 {
+			dropped = append(dropped, Drop{entry, "unset or empty: " + strings.Join(unset, ", ")})
+			continue
+		}
+		p := os.Expand(entry, func(k string) string { v, _ := lookup(k); return v })
+		if !rooted.IsRooted(p) {
+			dropped = append(dropped, Drop{entry, fmt.Sprintf("not an absolute path: %s", p)})
+			continue
+		}
+		p = filepath.Clean(p)
+		if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+			dropped = append(dropped, Drop{entry, fmt.Sprintf("not a directory: %s", p)})
+			continue
+		}
+		dup := false
+		for _, k := range kept {
+			dup = dup || k == p
+		}
+		if !dup {
+			kept = append(kept, p)
+		}
+	}
+	return kept, dropped
+}
+
+// servedRoots is the primary root, absolute, then the allowed ones.
+func servedRoots(primary string) []string {
+	abs, err := filepath.Abs(primary)
+	if err != nil {
+		abs = primary
+	}
+	return append([]string{abs}, AllowedRoots...)
+}
+
+// callRoot is the root a call runs in (ADR-219): the primary root when the
+// arguments carry no `root`, else the served root it names. Any other value is
+// a refusal, decided before anything is served, acknowledged or written.
+func callRoot(primary string, args json.RawMessage) (string, string) {
+	var a struct {
+		Root *json.RawMessage `json:"root"`
+	}
+	if json.Unmarshal(args, &a) != nil || a.Root == nil {
+		return primary, ""
+	}
+	served := servedRoots(primary)
+	var name string
+	if err := json.Unmarshal(*a.Root, &name); err == nil && name != "" {
+		clean := filepath.Clean(name)
+		if clean == served[0] {
+			return primary, ""
+		}
+		for _, r := range served[1:] {
+			if clean == r {
+				return r, ""
+			}
+		}
+	}
+	return "", fmt.Sprintf("root %s is not a root this server serves, so nothing was done: nothing was served or written, "+
+		"and an ack sent with this call was not recorded. This server serves %s; omit root for the first. "+
+		"Only the launcher adds a root (mrw mcp --allow DIR, or MRW_MCP_ALLOW)",
+		string(*a.Root), strings.Join(served, ", "))
+}
+
+// rootDescription is the `root` argument's description, naming what this
+// server serves so a caller can copy a root rather than guess one.
+func rootDescription() string {
+	d := "The root this call runs in, spelled exactly as listed. Omitted: the server's own root. " +
+		"The read, the acks, the ledger, the write and its check are all this root's; a plan never spans two roots."
+	if len(AllowedRoots) == 0 {
+		return d + " This server was launched with no other root, so only its own is served."
+	}
+	return d + " Besides its own root this server serves: " + strings.Join(AllowedRoots, ", ") + "."
+}
