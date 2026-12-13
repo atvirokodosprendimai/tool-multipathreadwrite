@@ -12,6 +12,7 @@
 package apply
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -3267,8 +3268,34 @@ func srcChangedSince(tr *tree, w pending) string {
 }
 
 func shaOf(t text) string {
-	sum := sha256.Sum256([]byte(t.join()))
-	return hex.EncodeToString(sum[:])
+	// Joining small files costs less than a buffered writer. Count an
+	// upper bound, stopping before a large file needs a full second scan.
+	const block = 4096
+	n := 0
+	for _, line := range t.lines {
+		n += len(line) + len(t.eol)
+		if n > block {
+			break
+		}
+	}
+	if n <= block {
+		sum := sha256.Sum256([]byte(t.join()))
+		return hex.EncodeToString(sum[:])
+	}
+
+	// Feed exactly the bytes t.join stages without materializing another
+	// file-sized string and byte slice. hash.Hash.Write never fails.
+	h := sha256.New()
+	w := bufio.NewWriterSize(h, block)
+	for i, line := range t.lines {
+		_, _ = w.WriteString(line)
+		if i+1 < len(t.lines) || t.final {
+			_, _ = w.WriteString(t.eol)
+		}
+	}
+	_ = w.Flush()
+	var sum [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
 func addrString(start, end int) string {
