@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -237,12 +238,16 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 	// ADR-093: an argument the tool does not declare is refused before
 	// dispatch, so nothing is served, written or acknowledged. The refusal is
 	// assigned rather than returned, so it leaves through the one funnel below.
-	if msg := undeclaredRefusal(p.Name, p.Arguments); msg != "" {
+	keys, msg := checkArguments(p.Name, p.Arguments)
+	if msg != "" {
 		res = errorResult(msg)
 	} else {
 		// ADR-219: the call's root, from the served roots only; a refusal
 		// leaves through the same funnel, before anything is served.
-		r, refusal := callRoot(root, p.Arguments)
+		r, refusal := root, ""
+		if keys.mayHave("root") {
+			r, refusal = callRoot(root, p.Arguments)
+		}
 		switch {
 		case p.Name != "mrw_read" && p.Name != "mrw_write":
 			return callToolResult{}, &rpcError{Code: codeInvalidParams, Message: "unknown tool: " + p.Name}
@@ -254,9 +259,9 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 			}
 			callOpenCode = json.Unmarshal(p.Meta, &host) == nil && host.OpenCode
 			defer func() { callOpenCode = false }()
-			res, rpcErr = readTool(r, p.Arguments)
+			res, rpcErr = readToolWithKeys(r, p.Arguments, keys)
 		default:
-			res, rpcErr = writeTool(r, p.Arguments)
+			res, rpcErr = writeToolWithKeys(r, p.Arguments, keys)
 		}
 	}
 	if rpcErr != nil {
@@ -297,7 +302,7 @@ func callToolCtx(ctx context.Context, root string, raw json.RawMessage, modern b
 // withinCeiling is the last thing every tool result passes through.
 //
 // ⚠ IT MAY ONLY EVER SHRINK AN ANSWER THAT LICENSED NOTHING. A served read is
-// measured and REFUSED before its ledger record is written (readTool), so it
+// measured and REFUSED before its ledger record is written (readToolWithKeys), so it
 // reaches here already inside the ceiling and this function never rewrites it.
 // If that ordering were reversed, this would discard lines the ledger had just
 // recorded as seen — ADR-002 inverted by a size check, which is exactly the
@@ -377,10 +382,10 @@ type readArgs struct {
 	// before dispatch, so the tool runs already inside it.
 	Root string `json:"root"`
 	// has is which arguments the call sent, apart from their values.
-	has map[string]bool `json:"-"`
+	has argumentKeys `json:"-"`
 }
 
-// readTool serves ranges and records what it observed, exactly as `mrw read`
+// readToolWithKeys serves ranges and records what it observed, exactly as `mrw read`
 // does — including the ledger write, which is how mrw learns what a file holds
 // and therefore what a later write is allowed to address.
 //
@@ -391,17 +396,19 @@ type readArgs struct {
 // very entry being acknowledged, and a pending store that cannot be loaded is
 // refused before anything is recorded. They are committed before the answer
 // goes out, so a write in the same turn sees the licence this call grants.
-func readTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
+func readToolWithKeys(root string, args json.RawMessage, keys argumentKeys) (callToolResult, *rpcError) {
 	var a struct {
 		Ack []string `json:"ack"`
 	}
-	_ = json.Unmarshal(args, &a) // serveRead refuses arguments that do not parse
+	if keys.mayHave("ack") {
+		_ = json.Unmarshal(args, &a) // serveRead refuses arguments that do not parse
+	}
 	batch, err := prepareAcks(root, a.Ack)
 	if err != nil {
 		return callToolResult{}, &rpcError{Code: codeInternal, Message: "ack: " + statehint.Hint(err).Error()}
 	}
 	noteAcks(batch.unknown, batch.kept)
-	res, rpcErr := serveRead(root, args, batch)
+	res, rpcErr := serveRead(root, args, keys, batch)
 	if rpcErr != nil || res.IsError {
 		return res, rpcErr
 	}
@@ -420,8 +427,8 @@ func readTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	return res, nil
 }
 
-// serveRead is readTool without the acknowledgements.
-func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResult, *rpcError) {
+// serveRead is readToolWithKeys without the acknowledgements.
+func serveRead(root string, args json.RawMessage, keys argumentKeys, batch *ackBatch) (callToolResult, *rpcError) {
 	var a readArgs
 	if name := nonUTF8Arg(args); name != "" {
 		return errorResult(nonUTF8Refusal(name)), nil
@@ -429,7 +436,7 @@ func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResu
 	if err := json.Unmarshal(args, &a); err != nil {
 		return errorResult("arguments: " + err.Error()), nil
 	}
-	a.has = presentKeys(args)
+	a.has = keys
 	// With grep, no spec is required at all — the walk starts at the root, the
 	// way `mrw read --grep P` with no paths does. Without it, a read with
 	// nothing to read is the caller's mistake.
@@ -466,7 +473,7 @@ func serveRead(root string, args json.RawMessage, batch *ackBatch) (callToolResu
 			return errorResult("count and stat: a count's header already carries what stat prints; drop stat"), nil
 		case a.MaxLines != nil:
 			return errorResult("count serves no line, so max_lines has nothing to cap; drop max_lines"), nil
-		case a.has["max_cols"]:
+		case bool(a.has["max_cols"]):
 			return errorResult("count serves no line, so max_cols has nothing to cut; drop max_cols"), nil
 		}
 	}
@@ -988,13 +995,13 @@ type writeArgs struct {
 	// Grep and Sub, or AstGrep and Rewrite, make the plan in place of Plan
 	// (ADR-161); Exclude and NoIgnore shape their walk. Sub and Rewrite are
 	// pointers because "" is a real replacement.
-	Grep     string          `json:"grep"`
-	Sub      *string         `json:"sub"`
-	AstGrep  string          `json:"ast_grep"`
-	Rewrite  *string         `json:"rewrite"`
-	Exclude  []string        `json:"exclude"`
-	has      map[string]bool `json:"-"`
-	NoIgnore bool            `json:"no_ignore"`
+	Grep     string       `json:"grep"`
+	Sub      *string      `json:"sub"`
+	AstGrep  string       `json:"ast_grep"`
+	Rewrite  *string      `json:"rewrite"`
+	Exclude  []string     `json:"exclude"`
+	has      argumentKeys `json:"-"`
+	NoIgnore bool         `json:"no_ignore"`
 	// Paths are the root-relative files and directories the walk starts at; none
 	// walks the whole root, as the CLI's paths do.
 	Paths []string `json:"paths"`
@@ -1002,11 +1009,11 @@ type writeArgs struct {
 	Root string `json:"root"`
 }
 
-// writeTool applies a plan through apply.Apply and returns the same Result the
+// writeToolWithKeys applies a plan through apply.Apply and returns the same Result the
 // --json receipt carries. Every step here mirrors `mrw write`: parse, resolve
 // working-set pointers, load the ledger, apply, record what was written, and
 // count the outcome for ADR-009's tally.
-func writeTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
+func writeToolWithKeys(root string, args json.RawMessage, keys argumentKeys) (callToolResult, *rpcError) {
 	var a writeArgs
 	if name := nonUTF8Arg(args); name != "" {
 		return errorResult(nonUTF8Refusal(name)), nil
@@ -1014,7 +1021,7 @@ func writeTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
 	if err := json.Unmarshal(args, &a); err != nil {
 		return errorResult("arguments: " + err.Error()), nil
 	}
-	a.has = presentKeys(args)
+	a.has = keys
 	if a.EchoPad < 0 {
 		return errorResult("echo_pad must be >= 0"), nil
 	}
@@ -3217,39 +3224,33 @@ func nonUTF8Refusal(name string) string {
 		"replace the bytes with U+FFFD and name a path you did not send; send the name as UTF-8", name)
 }
 
-// undeclaredRefusal is ADR-093's check: the refusal for arguments that carry a
-// key the named tool's inputSchema does not declare, or "" when there is none.
+// Only the property names are fixed. Build the schemas once to collect
+// them, but let tools/list keep reporting the current roots and limits.
+var declaredKeys = sync.OnceValue(func() map[string][]string {
+	names := make(map[string][]string)
+	for _, tl := range tools() {
+		schema, _ := tl.InputSchema.(map[string]any)
+		props, _ := schema["properties"].(map[string]any)
+		names[tl.Name] = slices.Sorted(maps.Keys(props))
+	}
+	return names
+})
+
+// checkArguments returns the keys both tools need for presence checks and
+// ADR-093's refusal for any the named tool does not declare.
 // The declared names are the schema's properties in tools(), the list a host is
 // shown, so there is no second list to drift from. It answers "" for a tool
 // tools() does not list, so the dispatch still answers -32602 (ADR-067), and
 // for arguments that are not valid UTF-8, so the tool's own refusal names them
 // (ADR-078).
-func undeclaredRefusal(name string, args json.RawMessage) string {
-	var declared []string
-	known := false
-	for _, tl := range tools() {
-		if tl.Name != name {
-			continue
-		}
-		known = true
-		schema, _ := tl.InputSchema.(map[string]any)
-		props, _ := schema["properties"].(map[string]any)
-		for k := range props {
-			declared = append(declared, k)
-		}
+func checkArguments(name string, args json.RawMessage) (argumentKeys, string) {
+	declared, known := declaredKeys()[name]
+	if !known || !utf8.Valid(args) {
+		return nil, ""
 	}
-	if !known {
-		return ""
-	}
-	if !utf8.Valid(args) {
-		return ""
-	}
-	var m map[string]json.RawMessage
-	if err := json.Unmarshal(args, &m); err != nil {
-		return "" // the tool's own decoder refuses these arguments by name
-	}
+	keys := presentKeys(args)
 	var undeclared []string
-	for k := range m {
+	for k := range keys {
 		// Exactly: encoding/json matches a key to a field case-insensitively,
 		// and that is not the contract, so "Plan" is not "plan".
 		if !slices.Contains(declared, k) {
@@ -3257,18 +3258,17 @@ func undeclaredRefusal(name string, args json.RawMessage) string {
 		}
 	}
 	if len(undeclared) == 0 {
-		return ""
+		return keys, ""
 	}
 	sort.Strings(undeclared)
-	sort.Strings(declared)
-	return fmt.Sprintf("%s does not take %s, so nothing was done: nothing was served or written, "+
+	return nil, fmt.Sprintf("%s does not take %s, so nothing was done: nothing was served or written, "+
 		"and an ack sent with this call was not recorded. %s takes %s (this server is mrw %s, "+
 		"and a key a later mrw declares is refused by this one). %s",
 		name, quoteAll(undeclared), name, quoteAll(declared), Version, cliRoute[name])
 }
 
 // cliRoute says, per tool, where the CLI has what the tool does not, for
-// undeclaredRefusal. Every flag named here is in that subcommand's --help and
+// checkArguments. Every flag named here is in that subcommand's --help and
 // none is an argument the tool declares (ADR-016's two checks, which
 // TestTheRefusalRoutesOnlyToFlagsTheCLIHas applies).
 var cliRoute = map[string]string{

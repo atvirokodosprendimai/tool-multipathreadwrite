@@ -20,19 +20,33 @@ import (
 // and `mrw write --grep --sub` call, so the two surfaces cannot disagree about
 // which lines change.
 
-// presentKeys is the arguments a call actually sent, apart from their values:
-// "grep": "" is a pattern that matches every line, as the CLI's empty --grep is,
-// and not a missing argument. A null counts as missing.
-func presentKeys(args json.RawMessage) map[string]bool {
-	var raw map[string]json.RawMessage
-	if json.Unmarshal(args, &raw) != nil {
+// argumentPresent records only whether an argument is non-null. The JSON
+// decoder supplies a complete value. Keeping a RawMessage here would copy
+// the entire plan just to find out which keys the caller sent.
+type argumentPresent bool
+
+// UnmarshalJSON discards the value after distinguishing null from a value.
+func (p *argumentPresent) UnmarshalJSON(value []byte) error {
+	*p = string(value) != "null"
+	return nil
+}
+
+// An empty grep is a pattern. A missing key or a final null is not.
+type argumentKeys map[string]argumentPresent
+
+// A missing key saves a scan of the whole call. A nil map means argument
+// checking deferred to the tool's own decoder, so keep its error order.
+func (keys argumentKeys) mayHave(name string) bool {
+	_, ok := keys[name]
+	return keys == nil || ok
+}
+
+func presentKeys(args json.RawMessage) argumentKeys {
+	var keys argumentKeys
+	if json.Unmarshal(args, &keys) != nil {
 		return nil
 	}
-	has := make(map[string]bool, len(raw))
-	for k, v := range raw {
-		has[k] = string(bytes.TrimSpace(v)) != "null"
-	}
-	return has
+	return keys
 }
 
 // hasGrep and hasAst say a finder was given. On mrw_read only a plan call
@@ -42,25 +56,25 @@ func presentKeys(args json.RawMessage) map[string]bool {
 // be asked as well (the Codex review of T9).
 func (a readArgs) hasGrep() bool {
 	if a.planned() && a.has != nil {
-		return a.has["grep"]
+		return bool(a.has["grep"])
 	}
 	return a.Grep != ""
 }
 func (a readArgs) hasAst() bool {
 	if a.planned() && a.has != nil {
-		return a.has["ast_grep"]
+		return bool(a.has["ast_grep"])
 	}
 	return a.AstGrep != ""
 }
 func (a writeArgs) hasGrep() bool {
 	if a.has != nil {
-		return a.has["grep"]
+		return bool(a.has["grep"])
 	}
 	return a.Grep != ""
 }
 func (a writeArgs) hasAst() bool {
 	if a.has != nil {
-		return a.has["ast_grep"]
+		return bool(a.has["ast_grep"])
 	}
 	return a.AstGrep != ""
 }

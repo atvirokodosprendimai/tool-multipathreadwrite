@@ -12,3 +12,8 @@ import (
 func callTool(root string, raw json.RawMessage, modern bool, release func()) (callToolResult, *rpcError) {
 	return callToolCtx(context.Background(), root, raw, modern, release)
 }
+
+// readTool supplies the same keys as dispatch for tests of the read handler alone.
+func readTool(root string, args json.RawMessage) (callToolResult, *rpcError) {
+	return readToolWithKeys(root, args, presentKeys(args))
+}
