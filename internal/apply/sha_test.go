@@ -39,6 +39,7 @@ func BenchmarkSHAOf(b *testing.B) {
 	}{
 		{"Tiny", 1, 5, "\n", true},
 		{"Source", 64, 78, "\r\n", true},
+		{"BlankLines", 4097, 0, "\n", true},
 		{"LongLine1MiB", 1, (1 << 20) - 1, "\n", true},
 		{"ManyLines1MiB", 1 << 14, 63, "\n", true},
 		{"Unterminated1MiB", 1, 1 << 20, "\n", false},

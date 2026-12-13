@@ -3288,7 +3288,9 @@ func shaOf(t text) string {
 	h := sha256.New()
 	w := bufio.NewWriterSize(h, block)
 	for i, line := range t.lines {
-		_, _ = w.WriteString(line)
+		if line != "" {
+			_, _ = w.WriteString(line)
+		}
 		if i+1 < len(t.lines) || t.final {
 			_, _ = w.WriteString(t.eol)
 		}
