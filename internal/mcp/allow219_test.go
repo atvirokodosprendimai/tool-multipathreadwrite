@@ -45,7 +45,7 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 
 	t.Run("served_in_allowed_root", func(t *testing.T) {
 		text := served0(t, call(t, rootA, "mrw_read", map[string]any{"specs": []any{"f.txt"}, "root": rootB}))
-		if !strings.Contains(text, "b2") || strings.Contains(text, "a2") {
+		if !strings.Contains(text, "| b2") || strings.Contains(text, "| a2") {
 			t.Fatalf("a read naming root B did not serve B's file:\n%s", text)
 		}
 		acksB = checkpointsIn(text)
@@ -76,7 +76,7 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 	})
 	t.Run("omitted_root_is_primary", func(t *testing.T) {
 		text := served0(t, call(t, rootA, "mrw_read", map[string]any{"specs": []any{"f.txt"}}))
-		if !strings.Contains(text, "a2") {
+		if !strings.Contains(text, "| a2") {
 			t.Fatalf("a read with no root did not serve the primary root:\n%s", text)
 		}
 	})

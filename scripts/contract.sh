@@ -2689,6 +2689,10 @@ for t in tools:
         props = t["inputSchema"].get("properties", {})
 for m in re.findall(r"--[a-z][a-z-]+", i):
     arg = m[2:].replace("-", "_")
+    # ADR-219: root picks among the roots the launcher allowed, while
+    # `mrw --root DIR read` reaches any checkout: the claim about --root stands.
+    if arg == "root":
+        continue
     assert arg not in props, "the wire names %s as the CLI's, but mrw_read declares %r" % (m, arg)
 PY
 [ $? -eq 0 ] && ok "and no flag it calls the CLI's is an argument this tool has" \
@@ -12727,6 +12731,42 @@ assert not call("write", plan=text(r), dry_run=True).get("isError")
 PY388
 then ok "388 usable acks, explicit empty-file licensing and executable plan text"
 else bad "388 MCP read and write did not agree"
+fi
+
+# 389. ADR-219: the launcher allows more roots and a call names one. Over the
+# built server, a read and an acknowledged write with root set to an allowed
+# directory land there and not in the launch root; a root nobody allowed is
+# refused naming the served roots, nothing written; an entry whose variable is
+# unset is dropped and named on stderr while the server still starts.
+R389="$WORK/r389"; mkdir -p "$R389/a" "$R389/b" "$R389/c"
+if XDG_STATE_HOME="$WORK/s389" ALLOW389="$R389/b" python3 - "$MRW" "$R389" <<'PY389'
+import json, re, subprocess, sys
+from pathlib import Path
+binary, base = sys.argv[1:]
+a, b, c = (str(Path(base, n)) for n in "abc")
+for root in (a, b, c):
+    Path(root, "f.txt").write_text("x1\nx2\n")
+def call(tool, **args):
+    message = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="mrw_"+tool, arguments=args))
+    p = subprocess.run([binary, "--root", a, "mcp", "--enable", "--allow", "$ALLOW389", "--allow", "$NOT_SET_389/x"],
+                       input=json.dumps(message)+"\n", check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       text=True, timeout=15)
+    assert "also serving " + b in p.stderr and "not serving $NOT_SET_389/x: unset or empty: NOT_SET_389" in p.stderr, p.stderr
+    return json.loads(p.stdout)["result"]
+def text(r):
+    return r["content"][0]["text"]
+page = text(call("read", specs=["f.txt"], root=b))
+ids = re.findall(r"-- ck ([a-f0-9]{16}) open", page)
+assert ids, page
+w = call("write", plan="@@ f.txt 2 replace\nB2\n", ack=ids, root=b)
+assert not w.get("isError") and w["structuredContent"]["failed"] == 0, w
+assert Path(b, "f.txt").read_text() == "x1\nB2\n" and Path(a, "f.txt").read_text() == "x1\nx2\n"
+r = call("write", plan="@@ f.txt 2 replace\nC2\n", root=c)
+assert r.get("isError") and a in text(r) and b in text(r), r
+assert Path(c, "f.txt").read_text() == "x1\nx2\n"
+PY389
+then ok "389 an allowed root is served and written by name; any other root is refused"
+else bad "389 the allow-list did not hold over the built server"
 fi
 
 # Nothing this run started may outlive it. Checked after the last row, so every

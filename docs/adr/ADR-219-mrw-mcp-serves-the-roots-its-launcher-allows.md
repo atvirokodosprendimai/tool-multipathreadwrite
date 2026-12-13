@@ -1,55 +1,91 @@
 # ADR-219: `mrw mcp` serves the roots its launcher allows
 
-**Status:** Draft
+**Status:** Accepted
+**Accepted by:** Zy, 2026-12-13, in the session that asked for it: the allow-list set by the launcher, expanded per machine, and a per-call `root` among the served roots, as this record states them; then the go for the READY lane after the PoC result.
 **Date:** 2026-12-13
 **Owner:** Zy
 **Spec:** None — no spec stage
-**Cross-references:** ADR-011, ADR-016, ADR-018, ADR-019, ADR-031, ADR-075, ADR-093, ADR-170
-**Governs:** `internal/mcp/root.go`, `internal/mcp/tools.go`, `internal/mcp/schema.go`, `internal/mcp/instructions.go`, `cmd/mrw/main.go`
+**Cross-references:** ADR-004, ADR-011, ADR-016, ADR-017, ADR-018, ADR-019, ADR-031, ADR-075, ADR-093, ADR-111, ADR-170, `docs/adr/BACKLOG.md`
+**Governs:** `internal/mcp/allow219.go`, `internal/mcp/tools.go`, `internal/mcp/mcp.go`, `cmd/mrw/main.go`
 **Enforced-by:** `internal/mcp/allow219_test.go::TestACallNamesAnAllowedRootAndUsesItsLedger`
-**Invalidates:** ADR-019 — Fork 3 ("`mrw mcp` stays single-root") and its Served-path sentence "One process, one root, one ledger"; Decision 1 (one root per run, one ledger per that root) is kept, per call.
-**Served-path change:** `mrw mcp --allow DIR` (repeatable) and `MRW_MCP_ALLOW` name more directories the server may serve, each expanded from mrw's environment at start; `mrw_read` and `mrw_write` take an optional `root` naming one of them, and the call then runs in that root exactly as a server launched with `--root` there would. Without `--allow` and `MRW_MCP_ALLOW` nothing changes.
+**Invalidates:** ADR-019 — Fork 3 ("`mrw mcp` stays single-root") and its Served-path sentence "One process, one root, one ledger", together with the clause of T3's test that no tool declares a `root`. Decision 1 (one root per run, one ledger per that root) is kept, per call.
+**Served-path change:** `mrw mcp --allow DIR` (repeatable) and `MRW_MCP_ALLOW` name more directories the server may serve, each expanded from mrw's environment at start; `mrw_read` and `mrw_write` take an optional `root` naming one of them, and the call then runs in that root exactly as a server launched with `--root` there would. Without `--allow` and `MRW_MCP_ALLOW` a call that sends no `root` is answered as before; both input schemas gain one property, and the handshake is unchanged.
 
 ## Context
 
 An agent host that has no shell, or that is told to use MCP, cannot reach a directory outside the one
-root `mrw mcp` was launched with (ADR-019, pick A). Measured 2026-12-13 on the owner's Linux machine,
-Claude Code 2.1.346: every running `mrw mcp` process holds `CLAUDE_PROJECT_DIR` and `CLAUDE_CONFIG_DIR`
-in its environment and no variable naming the session's scratch directory. The directories an agent
-needs beside the project (the host's config directory, a scratch directory) are at a different path on
-each machine, so a fixed second registration with a literal `--root` does not travel between machines.
-A plan addressing `/abs/path` on the one root writes `<root>/abs/path` (`known/mrw-mcp-abs-path`).
+root `mrw mcp` was launched with (ADR-019, pick A). The directories an agent needs beside its project
+are the host's config directory and a scratch directory, and both sit at a different path on each
+machine. Measured 2026-12-13 on one Linux machine, Claude Code 2.1.346, by reading
+`/proc/<pid>/environ` of the five running `mrw mcp` processes: each held `CLAUDE_PROJECT_DIR` and
+`CLAUDE_CONFIG_DIR`, none held a variable naming the session's scratch directory. So a second
+registration with a literal `--root` does not travel between machines, and a plan addressing
+`/abs/path` on the one root writes `<root>/abs/path`.
 
-## Decision (Draft)
+**The class.** Every site that decides which tree a call is answered in, found with
+`git grep -n -E 'ResolveRoot\(|CheckRoot\(|func Serve\(|callToolCtx\(|callRoot\(' -- internal/mcp cmd/mrw ':(exclude)*_test.go'`
+on `2ac106b6`: 9 lines, five sites. `ResolveRoot` and `CheckRoot` choose and guard the launch root
+(unchanged); `mrw mcp`'s action hands it to `Serve`, which hands it to every call through
+`callToolCtx`; `callRoot`, new here, is the one place a call's root is chosen. Left out on purpose:
+the CLI (`--root` already reaches any checkout, ADR-018 leaves it unguarded) and the engine packages,
+which keep taking one root per run.
 
-1. The launcher, never the model, names the extra roots: `mrw mcp --allow DIR`, repeatable, and
-   `MRW_MCP_ALLOW`, a list split by the OS path-list separator. Each entry has `$VAR` and `${VAR}`
-   expanded from mrw's own environment at start. An entry whose variable is unset or empty, that is
-   not absolute after expansion, or that is not a directory, is dropped and named on the startup line;
-   the server still starts.
-2. Both tools take an optional `root`: the primary root or one of the allowed roots, spelled as the
-   startup line and the tool description print it. Omitted means the primary root, as today. Any
-   other value is refused before anything is served, acknowledged or written, and the refusal lists
-   the roots this server serves.
-3. A call runs wholly in its root: path resolution, the ledger, pending acknowledgements, the write
+## Existing Primitives Audit
+
+- **`mcp.ResolveRoot` / `mcp.CheckRoot` (ADR-011, ADR-018):** the launch root and its guard. **Reused
+  unchanged**: the primary root is chosen as before, and an allowed root is explicit, so ADR-018's
+  rule that a named root is honoured covers it.
+- **`state.Dir(root)` and the pending store (ADR-004, ADR-031):** one state namespace per resolved
+  absolute root already exists, and acks are held per root. **Reused**: a call that runs in root B
+  reads B's ledger and B's pending acks, so an ack served under B licenses nothing under A without new
+  code (`TestAWriteCannotSpendAnotherRootsLedger`, ADR-019's Enforced-by, still holds).
+- **The write lock (ADR-075):** per checkout. **Reused**: a call in B takes B's lock.
+- **ADR-093's undeclared-argument refusal:** **reused**. `root` is declared in both schemas, so an
+  older server refuses it by name rather than ignoring it.
+- **`rooted.IsRooted`:** the absoluteness test this repository uses instead of `filepath.IsAbs`.
+  **Reused** for each expanded entry.
+
+## Decision
+
+1. **The launcher, never the model, names the extra roots.** `mrw mcp --allow DIR`, repeatable, and
+   `MRW_MCP_ALLOW`, a list split by the OS path-list separator, flag entries first. Each entry has
+   `$VAR` and `${VAR}` expanded from mrw's own environment at start. An entry whose variable is unset
+   or empty, that is not absolute after expansion, or that is not a directory is dropped and named on
+   stderr as `mrw mcp: not serving ENTRY: REASON`; each kept one is announced as
+   `mrw mcp: also serving DIR`. The server starts either way. Kept entries are cleaned and kept once.
+2. **Both tools take an optional `root`**, a string: the primary root as the startup line prints it, or
+   one of the allowed roots as listed. Omitted, the call runs in the primary root as before. Any other
+   value is refused as a tool error before anything is served, acknowledged or written, and the
+   refusal lists every root this server serves and says only the launcher adds one.
+3. **A call runs wholly in its root**: path resolution, the ledger, pending acknowledgements, the write
    lock and the check are that root's, as for a server launched with `--root` there. A plan never
-   spans two roots; an ack served under one root licenses nothing under another.
+   spans two roots.
+4. **The surface says so where it has room.** The handshake is unchanged: it sat a few bytes under its
+   4096-byte bound (ADR-037), and the clause measured 2026-12-13 took it to 4166. The `root`
+   property's description says that only the launcher adds a root (`mrw mcp --allow DIR`,
+   `MRW_MCP_ALLOW`), and lists the roots this server was allowed.
 
-**What shows it works:** a server launched on root A with `--allow B` reads `x` with `root: B`, the
-ack licenses a write to `x` with `root: B`, which lands in B; the same write without `root` is refused
-in A; `root: C` is refused naming A and B.
-
-**How it may fail:** the handshake grows past its 4096-byte bound once it names the roots; an entry a
-launcher writes too broadly (`$HOME`) is honoured, because a named root is stated intent (ADR-018).
+What would make this fail: a call naming B whose read, ack or write lands in A, or a root the launcher
+did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (eight cases, through
+`Serve`) and contract §389 (the built binary, with a real environment variable) each produce both.
 
 ## Alternatives Considered
 
 - **A second registration per directory (ADR-019 pick A):** works today and needs no code. Rejected as
   the answer because the paths differ per machine and per host configuration, and one server per
   directory multiplies the tool names a model has to choose between.
-- **MCP `roots/list`:** the client names the roots. Rejected for now: a scratch directory is not a root
-  any host sends, and ADR-019 measured no client sending it.
-- **A per-call `root` with no allow-list:** rejected, as in ADR-019: the model could widen its own reach.
+- **MCP `roots/list`:** the client names the roots. Rejected: a scratch directory is not a root any
+  host sends, and ADR-019's readings saw no client send it.
+- **Choosing the root from an absolute path inside the specs or the plan:** rejected. It needs every
+  address form (specs, `files_from`, `paths`, plan headers, foreign formats) parsed for a root before
+  the engine sees it, and a path that two roots contain would need a tie rule.
+- **A per-call `root` with no allow-list:** rejected, as in ADR-019: the model could widen its reach.
+
+## Component / Boundary Impact
+
+None — internal to `internal/mcp` and the `mrw mcp` subcommand of `cmd/mrw`. The engine packages
+(`internal/read`, `internal/apply`, `internal/plan`, `internal/seen`, `internal/check`,
+`internal/state`) are unchanged: each still receives one root per run.
 
 ## Wiring & Contract Changes
 
@@ -57,20 +93,48 @@ launcher writes too broadly (`$HOME`) is honoured, because a named root is state
 |---------|--------|----------|-------------|
 | `mrw mcp` flag | `--allow DIR`, repeatable | `cmd/mrw/main.go` | a host registration |
 | environment | `MRW_MCP_ALLOW`, a path list | the launcher | `mcp.ResolveAllowed` |
-| `mrw_read`, `mrw_write` input schema | optional `root` (string) | `internal/mcp/schema.go` | MCP hosts and models |
-| startup line on stderr | names the allowed roots and each dropped entry with its reason | `cmd/mrw/main.go` | the host log |
-| handshake instructions | one sentence on `root` | `internal/mcp/instructions.go` | MCP hosts |
+| `mrw_read`, `mrw_write` input schema | optional `root` (string) | `internal/mcp/mcp.go` | MCP hosts and models |
+| startup lines on stderr | `also serving DIR`, `not serving ENTRY: REASON` | `cmd/mrw/main.go` | the host log |
+| `root` property description | names `--allow DIR`, `MRW_MCP_ALLOW` and the allowed roots; the handshake is unchanged | `internal/mcp/allow219.go` | MCP hosts and models |
+
+No receipt key changes (ADR-111): a refusal is an ordinary tool error.
+
+## Inter-task Contracts
+
+None — one task.
 
 ## Implementation
 
-`tasks/T1-allow-list-and-the-root-argument.md`, lane PoC.
+`tasks/README.md`; one task, `tasks/T1-allow-list-and-the-root-argument.md`.
+
+## Consequences
+
+- **Positive:** one registration serves the project and the directories beside it on every machine,
+  each by its own ledger; the model cannot widen what it reaches.
+- **Negative:** a model now has one more argument to get right, and a root it names must be spelled as
+  listed.
+- **Neutral:** the legacy golden transcript changes by the two `root`
+  properties; a call that sends no `root` is answered as before.
 
 ## Out of Scope
 
 - A plan that writes into two roots at once (permanent: boundary: one root per call keeps one ledger and one write lock per transaction, ADR-019 Decision 1).
 - Discovering the host's scratch directory by itself (permanent: boundary: mrw reads no host's variables of its own accord; the launcher names what it allows).
+- Choosing a root from an absolute path in the specs or the plan (permanent: boundary: Alternatives; a root is named once per call, by `root`).
+
+## Risks
+
+| Risk | Likelihood | Impact | Mitigation |
+|------|------------|--------|------------|
+| A launcher allows something broad (`$HOME`) | Med | Med | Honoured, as ADR-018 honours a named root; the startup line names it |
+| A model sends `root` spelled differently from the list | Med | Low | Refused, the refusal lists the exact spellings |
+| A model never reads the `root` description | Med | Low | The call still runs in the primary root; a wrong `root` is refused with the list |
 
 ## Rollback
 
 Remove `--allow` and `MRW_MCP_ALLOW` from the registration: the server is single-root again. Reverting
 the code removes the `root` argument; a caller still sending it is refused by ADR-093.
+
+## Follow-ups
+
+- [ ] None.

@@ -260,6 +260,14 @@ Archived: [BACKLOG-archive.md](BACKLOG-archive.md)
   T2 pins two-root isolation; T3 teaches launch `--root`. The historical
   analysis above is what the record carried forward; it is not deleted.
 
+  **RECEIPT, 2026-12-13 — ADR-219 amends Fork 3: the launcher allows more roots.**
+  `docs/adr/ADR-219-mrw-mcp-serves-the-roots-its-launcher-allows.md`. Allow-only, resolved once at
+  startup, set by the launcher (`mrw mcp --allow DIR`, `MRW_MCP_ALLOW`, `$VAR` expanded per machine),
+  never by a file or a call; a call names one served root with `root` and runs wholly in it, one
+  ledger per root. A plan still never spans two roots, so the per-hunk ledger question stays closed.
+  The trigger was not Desktop: the directories an agent needs beside its project (the host's config
+  directory, a scratch directory) sit at a different path on each machine.
+
   **From ADR-019 Follow-ups, kept here so the record's deferrals have a receipt:**
   - A Desktop-population measurement of how many trees one session actually
     needs. The coder count is not that measurement.

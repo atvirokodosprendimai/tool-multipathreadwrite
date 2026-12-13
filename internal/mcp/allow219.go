@@ -112,7 +112,8 @@ func callRoot(primary string, args json.RawMessage) (string, string) {
 // server serves so a caller can copy a root rather than guess one.
 func rootDescription() string {
 	d := "The root this call runs in, spelled exactly as listed. Omitted: the server's own root. " +
-		"The read, the acks, the ledger, the write and its check are all this root's; a plan never spans two roots."
+		"The read, the acks, the ledger, the write and its check are all this root's; a plan never spans two roots. " +
+		"Only the launcher adds a root, with mrw mcp --allow DIR or MRW_MCP_ALLOW."
 	if len(AllowedRoots) == 0 {
 		return d + " This server was launched with no other root, so only its own is served."
 	}
