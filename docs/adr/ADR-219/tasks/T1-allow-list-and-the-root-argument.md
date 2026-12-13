@@ -76,6 +76,7 @@ test (`TestAnExponentIsReducedExactlyAndInLinearTime`) that goes red under load 
 | 4 — it is used | nothing measures this yet |
 
 ## Mutation Log
+- 2026-12-13 · d423c696* · mutant killed · exit 1 · `internal/mcp/tools.go` · S6: a read that ignores the named root and serves the launch root · acceptance-sha256:69590df4e0f591d36960027009911573b4aae66962b9cd57b0e51391c9f1029d
 
 ## Invariants
 
@@ -98,3 +99,8 @@ A served root other than the one named answers a call; or an engine package woul
 - The CLI: it already takes any `--root`.
 
 ## Verification Log
+- 2026-12-13 · d423c696* · exit 1 · `out="$(mktemp)" \ …` · acceptance-sha256:69590df4e0f591d36960027009911573b4aae66962b9cd57b0e51391c9f1029d · ms:2849 · test-lock-sha256:98ab934eb5bb26183fc556922514c7a283710fde7a7e10d15bb6e03074a1ebdc · test-lock-file:docs/adr/locks/98ab934eb5bb26183fc556922514c7a283710fde7a7e10d15bb6e03074a1ebdc.lock
+  ```
+  ```
+- 2026-12-13 · d423c696* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:69590df4e0f591d36960027009911573b4aae66962b9cd57b0e51391c9f1029d · ms:1141
+- 2026-12-13 · d423c696* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:69590df4e0f591d36960027009911573b4aae66962b9cd57b0e51391c9f1029d · ms:4755
