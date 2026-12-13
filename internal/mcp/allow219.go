@@ -23,8 +23,11 @@ type Drop struct {
 	Reason string
 }
 
-// varName matches $NAME and ${NAME}, the forms os.Expand expands.
-var varName = regexp.MustCompile(`\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?`)
+// varRef matches $NAME and ${NAME}, the only forms an entry may use. os.Expand
+// was not used: it also expands $1, $$, $@ and a broken ${ to "" or to text
+// without asking the lookup, and an entry such as /srv/$1 would then name
+// /srv, a directory nobody wrote (found by the review of ADR-219).
+var varRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
 // ResolveAllowed expands each entry's $VAR and ${VAR} with lookup and keeps the
 // entries that then name an absolute directory, cleaned, in order and once
@@ -39,17 +42,24 @@ func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]str
 		if strings.TrimSpace(entry) == "" {
 			continue
 		}
-		var unset []string
-		for _, m := range varName.FindAllStringSubmatch(entry, -1) {
-			if v, ok := lookup(m[1]); !ok || v == "" {
-				unset = append(unset, m[1])
-			}
+		if strings.Contains(varRef.ReplaceAllLiteralString(entry, ""), "$") {
+			dropped = append(dropped, Drop{entry, "a $ that is not $NAME or ${NAME}"})
+			continue
 		}
+		var unset []string
+		p := varRef.ReplaceAllStringFunc(entry, func(ref string) string {
+			m := varRef.FindStringSubmatch(ref)
+			name := m[1] + m[2]
+			v, ok := lookup(name)
+			if !ok || v == "" {
+				unset = append(unset, name)
+			}
+			return v
+		})
 		if len(unset) > 0 {
 			dropped = append(dropped, Drop{entry, "unset or empty: " + strings.Join(unset, ", ")})
 			continue
 		}
-		p := os.Expand(entry, func(k string) string { v, _ := lookup(k); return v })
 		if !rooted.IsRooted(p) {
 			dropped = append(dropped, Drop{entry, fmt.Sprintf("not an absolute path: %s", p)})
 			continue

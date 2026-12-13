@@ -48,7 +48,7 @@ picks one of the served roots, the whole call then running in it.
 out="$(mktemp)" \
   && go test -count=1 -v ./internal/mcp -run '^TestACallNamesAnAllowedRootAndUsesItsLedger$' > "$out" \
   && [ "$(grep -c '^--- PASS: ' "$out")" -eq 1 ] && ! grep -q -- '--- SKIP' "$out" \
-  && for c in served_in_allowed_root ack_licenses_write_there omitted_root_is_primary other_root_refused ack_does_not_cross_roots unset_var_dropped relative_dropped missing_dir_dropped; do grep -q "^    --- PASS: TestACallNamesAnAllowedRootAndUsesItsLedger/$c " "$out" || exit 1; done \
+  && for c in served_in_allowed_root ack_licenses_write_there omitted_root_is_primary primary_root_named other_root_refused ack_does_not_cross_roots unset_var_dropped empty_var_dropped relative_dropped missing_dir_dropped positional_var_dropped special_var_dropped open_brace_dropped; do grep -q "^    --- PASS: TestACallNamesAnAllowedRootAndUsesItsLedger/$c " "$out" || exit 1; done \
   && grep -q '^# 389\. ' scripts/contract.sh && bash -n scripts/contract.sh \
   && go test -count=1 ./internal/mcp -run '^(TestTheSurfaceNamesTheRootThePickChose|TestTheRoutingClaimsOnlyRealExclusives|TestALegacyResultIsUnchangedByTheModernPath|TestAWriteCannotSpendAnotherRootsLedger)$' \
   && base="$(git merge-base HEAD origin/main)" && git diff --quiet "$base" -- internal/read internal/apply internal/plan internal/seen internal/check internal/state && [ -z "$(git status --porcelain --untracked-files=all -- internal/read internal/apply internal/plan internal/seen internal/check internal/state)" ]

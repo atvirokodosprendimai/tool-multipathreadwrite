@@ -468,8 +468,11 @@ func main() {
 // more caller of the same functions rather than a second engine.
 func mcpCmd() *cli.Command {
 	return &cli.Command{
-		Name:  "mcp",
-		Usage: "serve mrw over the Model Context Protocol on stdio",
+		Name: "mcp",
+		// ADR-219: an --allow value is one directory, commas included; the
+		// parser's default would split "/srv/a,b" into two entries.
+		DisableSliceFlagSeparator: true,
+		Usage:                     "serve mrw over the Model Context Protocol on stdio",
 		Description: `Speaks newline-delimited JSON-RPC 2.0 on stdin and stdout, which is
 what an MCP host connects to. There is no socket and nothing listens on a port.
 

@@ -37,8 +37,10 @@ which keep taking one root per run.
   rule that a named root is honoured covers it.
 - **`state.Dir(root)` and the pending store (ADR-004, ADR-031):** one state namespace per resolved
   absolute root already exists, and acks are held per root. **Reused**: a call that runs in root B
-  reads B's ledger and B's pending acks, so an ack served under B licenses nothing under A without new
-  code (`TestAWriteCannotSpendAnotherRootsLedger`, ADR-019's Enforced-by, still holds).
+  reads B's pending acks and the ledger of B's checkout, so an ack served under B licenses nothing
+  under A without new code (`TestAWriteCannotSpendAnotherRootsLedger`, ADR-019's Enforced-by, still
+  holds). The ledger and the write lock are keyed by checkout top (ADR-161 Decision 14): when an allowed
+  root lies inside the primary's checkout, both share that ledger, which licenses only the same file.
 - **The write lock (ADR-075):** per checkout. **Reused**: a call in B takes B's lock.
 - **ADR-093's undeclared-argument refusal:** **reused**. `root` is declared in both schemas, so an
   older server refuses it by name rather than ignoring it.
@@ -53,8 +55,11 @@ which keep taking one root per run.
    or empty, that is not absolute after expansion, or that is not a directory is dropped and named on
    stderr as `mrw mcp: not serving ENTRY: REASON`; each kept one is announced as
    `mrw mcp: also serving DIR`. The server starts either way. Kept entries are cleaned and kept once.
+   Only `$NAME` and `${NAME}` expand: an entry holding any other `$` (`$1`, `$$`, `$@`, an
+   unclosed `${`) is dropped, since `os.Expand` would turn it into a directory nobody wrote. A flag
+   value is one directory, commas included.
 2. **Both tools take an optional `root`**, a string: the primary root as the startup line prints it, or
-   one of the allowed roots as listed. Omitted, the call runs in the primary root as before. Any other
+   one of the allowed roots as listed. Omitted or null, the call runs in the primary root as before. Any other
    value is refused as a tool error before anything is served, acknowledged or written, and the
    refusal lists every root this server serves and says only the launcher adds one.
 3. **A call runs wholly in its root**: path resolution, the ledger, pending acknowledgements, the write
@@ -66,7 +71,7 @@ which keep taking one root per run.
    `MRW_MCP_ALLOW`), and lists the roots this server was allowed.
 
 What would make this fail: a call naming B whose read, ack or write lands in A, or a root the launcher
-did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (eight cases, through
+did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (thirteen cases, through
 `Serve`) and contract §389 (the built binary, with a real environment variable) each produce both.
 
 ## Alternatives Considered

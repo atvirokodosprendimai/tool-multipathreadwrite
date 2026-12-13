@@ -583,7 +583,8 @@ Beside its root, the launcher may allow more directories (ADR-219): `mrw mcp --e
 repeatable, and `MRW_MCP_ALLOW`, a list split like `PATH`. Each entry has `$VAR` and `${VAR}` expanded
 from the server's own environment when it starts, so one registration fits machines whose directories
 differ, for example `--allow '$CLAUDE_CONFIG_DIR'`. An entry whose variable is unset or empty, that is
-not absolute, or that is not a directory is dropped and named on stderr; the server still starts. A call
+not absolute, or that is not a directory is dropped and named on stderr, as is one holding any other `$`
+(`$1`, `$@`, an unclosed `${`); the server still starts. A `--allow` value is one directory, commas included. A call
 names one of the served roots with the `root` argument of either tool, spelled as the stderr line and
 the argument's description list it, and the whole call then runs in that root: its read, acks, ledger,
 write and check. Omitted, `root` is the server's own root; any other value is refused before anything is
