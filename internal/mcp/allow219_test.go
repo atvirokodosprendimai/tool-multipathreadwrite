@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -186,6 +187,10 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 		}
 	})
 	t.Run("other_root_refused", func(t *testing.T) {
+		listed, err := json.Marshal([]string{absA, rootB})
+		if err != nil {
+			t.Fatal(err)
+		}
 		for _, root := range []any{rootC, "", 5, []any{rootB}} {
 			for _, tool := range []string{"mrw_read", "mrw_write"} {
 				args := map[string]any{"specs": []any{"f.txt"}, "root": root}
@@ -194,7 +199,7 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 				}
 				res := call(t, rootA, tool, args)
 				text := served0(t, res)
-				if res["isError"] != true || !containsAll(text, absA, rootB) || strings.Contains(text, "| c2") {
+				if res["isError"] != true || !strings.Contains(text, string(listed)) || strings.Contains(text, "| c2") {
 					t.Fatalf("%s with root %v was not refused naming the served roots: %v", tool, root, res)
 				}
 			}

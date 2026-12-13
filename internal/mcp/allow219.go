@@ -143,10 +143,21 @@ func callRoot(primary string, args json.RawMessage) (string, string) {
 			}
 		}
 	}
+	listed := served[0]
+	if len(served) > 1 {
+		listed = rootList(served)
+	}
 	return "", fmt.Sprintf("root %s is not a root this server serves, so nothing was done: nothing was served or written, "+
 		"and an ack sent with this call was not recorded. This server serves %s; omit root for the first. "+
 		"Only the launcher adds a root (mrw mcp --allow DIR, or MRW_MCP_ALLOW)",
-		string(*a.Root), strings.Join(served, ", "))
+		string(*a.Root), listed)
+}
+
+// A directory can itself contain a comma and a space. JSON keeps the
+// boundaries clear and gives the caller values it can copy into a call.
+func rootList(roots []string) string {
+	b, _ := json.Marshal(roots) // A slice of strings always encodes.
+	return string(b)
 }
 
 // rootDescription is the `root` argument's description, naming what this
@@ -159,5 +170,5 @@ func rootDescription() string {
 	if len(AllowedRoots) == 0 {
 		return d + " This server was launched with no other root, so only its own is served."
 	}
-	return d + " Besides its own root this server serves: " + strings.Join(AllowedRoots, ", ") + "."
+	return d + " Besides its own root this server serves: " + rootList(AllowedRoots) + "."
 }

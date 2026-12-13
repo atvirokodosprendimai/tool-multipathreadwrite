@@ -68,7 +68,8 @@ which keep taking one root per run.
 2. **Both tools take an optional `root`**, a string: the primary root as the startup line prints it, or
    one of the allowed roots as listed. Omitted or null, the call runs in the primary root as before. Any other
    value is refused as a tool error before anything is served, acknowledged or written, and the
-   refusal lists every root this server serves and says only the launcher adds one.
+   refusal lists every root this server serves and says only the launcher adds one. With extra roots,
+   the refusal and the descriptions use JSON arrays so even names containing commas are unambiguous.
 3. **A call runs wholly in its root**: path resolution, the ledger, pending acknowledgements, the write
    lock and the check are that root's, as for a server launched with `--root` there. A plan never
    spans two roots.
@@ -131,8 +132,9 @@ None — one task.
   each by its own ledger; the model cannot widen what it reaches.
 - **Negative:** a model now has one more argument to get right, and a root it names must be spelled as
   listed.
-- **Neutral:** the legacy golden transcript changes by the two `root`
-  properties; a call that sends no `root` is answered as before.
+- **Neutral:** the legacy `tools/list` transcript gains both `root` properties and a reminder on
+  `mrw_read` to repeat the root when continuing a read. The single-root handshake stays
+  byte-identical. Calls that omit `root` still use the primary root.
 
 ## Out of Scope
 

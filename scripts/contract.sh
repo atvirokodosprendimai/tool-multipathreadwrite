@@ -12742,7 +12742,7 @@ fi
 # one entry, not two. A missing component or a link followed by .. must
 # not grant access to the directory reached by cleaning the path first.
 # Only the environment list supplies d and e. Read distinct bytes from both.
-R389="$WORK/r389"; mkdir -p "$R389/a" "$R389/b" "$R389/c" "$R389/b,c" "$R389/d" "$R389/e"
+R389="$WORK/r389"; mkdir -p "$R389/a" "$R389/b" "$R389/c" "$R389/b, c" "$R389/d" "$R389/e"
 if XDG_STATE_HOME="$WORK/s389" ALLOW389="$R389/b" python3 - "$MRW" "$R389" <<'PY389'
 import json, os, re, subprocess, sys
 from pathlib import Path
@@ -12765,7 +12765,7 @@ for directory in env_roots:
 def request(message):
     p = subprocess.run([binary, "--root", a, "mcp", "--enable", "--allow", "$ALLOW389", "--allow", "$NOT_SET_389/x",
                         "--allow", c+"/missing/..", "--allow", c+"/link/..", "--allow", "$BAD389",
-                        "--allow", "$ALLOW389/$1", "--allow", str(Path(base, "b,c"))],
+                        "--allow", "$ALLOW389/$1", "--allow", str(Path(base, "b, c"))],
                        input=json.dumps(message)+"\n", check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, timeout=15)
     assert "also serving " + b + " " in p.stderr and "not serving $NOT_SET_389/x: unset or empty: NOT_SET_389" in p.stderr, p.stderr
@@ -12773,16 +12773,23 @@ def request(message):
     for entry in (c+"/missing/..", c+"/link/.."):
         assert "not serving " + entry + ":" in p.stderr, p.stderr
     assert "not serving $ALLOW389/$1: a $ that is not" in p.stderr, p.stderr
-    assert "also serving " + str(Path(base, "b,c")) + " " in p.stderr and "not an absolute path" not in p.stderr, p.stderr
+    assert "also serving " + str(Path(base, "b, c")) + " " in p.stderr and "not an absolute path" not in p.stderr, p.stderr
     return json.loads(p.stdout)["result"]
 def call(tool, **args):
     return request(dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="mrw_"+tool, arguments=args)))
 def text(r):
     return r["content"][0]["text"]
 meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}}
+expected = [b, str(Path(base, "b, c")), *map(str, env_roots)]
 for method in ("server/discover", "tools/list"):
     result = request(dict(jsonrpc="2.0", id=1, method=method, params={"_meta":meta}))
     assert result["cacheScope"] == "private" and result["ttlMs"] == 0, method
+    if method == "tools/list":
+        assert len(result["tools"]) == 2, result
+        for tool in result["tools"]:
+            description = tool["inputSchema"]["properties"]["root"]["description"]
+            listed, _ = json.JSONDecoder().raw_decode(description[description.index("["):])
+            assert listed == expected, description
 i = request(hello)["instructions"]
 assert "ONE fixed checkout" not in i and "root on each call" in i and len(i.encode()) <= 4096, i
 for directory in env_roots:
@@ -12795,7 +12802,9 @@ w = call("write", plan="@@ f.txt 2 replace\nB2\n", ack=ids, root=b)
 assert not w.get("isError") and w["structuredContent"]["failed"] == 0, w
 assert Path(b, "f.txt").read_text() == "x1\nB2\n" and Path(a, "f.txt").read_text() == "x1\nx2\n"
 r = call("write", plan="@@ f.txt 2 replace\nC2\n", root=c)
-assert r.get("isError") and a in text(r) and b in text(r), r
+assert r.get("isError"), r
+listed, _ = json.JSONDecoder().raw_decode(text(r).split("This server serves ", 1)[1])
+assert listed == [a, *expected], listed
 assert Path(c, "f.txt").read_text() == "x1\nx2\n"
 PY389
 then ok "389 an allowed root is served and written by name; any other root is refused"

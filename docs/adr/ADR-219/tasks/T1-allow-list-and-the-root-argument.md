@@ -89,13 +89,13 @@ test (`TestAnExponentIsReducedExactlyAndInLinearTime`) that goes red under load 
 
 ## Invariants
 
-- Without `--allow` and `MRW_MCP_ALLOW` every answer is byte-identical to today's.
+- Without extra roots the handshake stays byte-identical. The tool list gains both `root` properties and a continuation reminder on `mrw_read`.
 - The model cannot add a root: only the launcher's flag and environment can.
 - A call reads one ledger, takes one write lock, runs one check, all of its own root.
 
 ## Risks
 
-- The handshake has little room. Keep both versions under 4096 bytes and list the extra paths only in the schema.
+- The handshake has little room. Keep both versions under 4096 bytes. List extra paths in the schema and in refusals for unserved roots.
 - What the test doubles do not model: the test passes the environment as a lookup function, not the process's own; §389 meets the real environment through the built binary.
 
 ## Stop Condition
@@ -136,3 +136,5 @@ A served root other than the one named answers a call; or an engine package woul
 - 2026-12-13 · 83f09546* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:1662
 - 2026-12-13 · 880522e3* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:2093
 - 2026-12-13 · 880522e3* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:1704
+- 2026-12-13 · cc429d2c* · exit 0 · `adr-verify --relock --replace-hashes` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:14 · test-lock-sha256:7b5d6d6ac272d462ce17a00f7bc505fd2881ef734478ab2917dcf4f94c8aa808 · test-lock-file:docs/adr/locks/7b5d6d6ac272d462ce17a00f7bc505fd2881ef734478ab2917dcf4f94c8aa808.lock · test-lock-kind:replace
+- 2026-12-13 · cc429d2c* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:2585
