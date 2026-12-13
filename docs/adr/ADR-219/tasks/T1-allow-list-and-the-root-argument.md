@@ -78,6 +78,7 @@ test (`TestAnExponentIsReducedExactlyAndInLinearTime`) that goes red under load 
 ## Mutation Log
 - 2026-12-13 · d423c696* · mutant killed · exit 1 · `internal/mcp/tools.go` · S6: a read that ignores the named root and serves the launch root · acceptance-sha256:69590df4e0f591d36960027009911573b4aae66962b9cd57b0e51391c9f1029d
 - 2026-12-13 · cf463afe* · mutant killed · exit 1 · `internal/mcp/allow219.go` · S2: an entry with $1, $@ or an unclosed ${ is no longer dropped · acceptance-sha256:75c15e6f1519af20cd92d19ecb85e045459a32c7ee728c7de1df45580770aaa9
+- 2026-12-13 · 4c2df2a3* · mutant killed · exit 1 · `internal/mcp/allow219.go` · S3: the caller spelling is cleaned before it is compared, so missing/../B reaches B · acceptance-sha256:8a83467afaad209f959fc704038046a92d80cd477be2a2b7c0d228290a91c2a5
 
 ## Invariants
 
@@ -111,3 +112,9 @@ A served root other than the one named answers a call; or an engine package woul
 - 2026-12-13 · cf463afe* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:75c15e6f1519af20cd92d19ecb85e045459a32c7ee728c7de1df45580770aaa9 · ms:1246
 - 2026-12-13 · cf463afe* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:75c15e6f1519af20cd92d19ecb85e045459a32c7ee728c7de1df45580770aaa9 · ms:4730
 - 2026-12-13 · cf463afe* · exit 0 · `adr-verify --relock --replace-hashes` · acceptance-sha256:75c15e6f1519af20cd92d19ecb85e045459a32c7ee728c7de1df45580770aaa9 · ms:2101 · test-lock-sha256:6d7814eee0b7da3a6b259c67dcc5a677bc976132d1e8b981963ea52370d39d25 · test-lock-file:docs/adr/locks/6d7814eee0b7da3a6b259c67dcc5a677bc976132d1e8b981963ea52370d39d25.lock · test-lock-kind:replace
+- 2026-12-13 · 4c2df2a3* · exit 1 · `out="$(mktemp)" \ …` · acceptance-sha256:8a83467afaad209f959fc704038046a92d80cd477be2a2b7c0d228290a91c2a5 · ms:2484
+  ```
+  ```
+- 2026-12-13 · 4c2df2a3* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8a83467afaad209f959fc704038046a92d80cd477be2a2b7c0d228290a91c2a5 · ms:1197
+- 2026-12-13 · 4c2df2a3* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8a83467afaad209f959fc704038046a92d80cd477be2a2b7c0d228290a91c2a5 · ms:4978
+- 2026-12-13 · 4c2df2a3* · exit 0 · `adr-verify --relock --replace-hashes` · acceptance-sha256:8a83467afaad209f959fc704038046a92d80cd477be2a2b7c0d228290a91c2a5 · ms:50 · test-lock-sha256:a2e94b924570d10160f79c68e1d892aba8a8394415c12d225aa9cc87dbedfa64 · test-lock-file:docs/adr/locks/a2e94b924570d10160f79c68e1d892aba8a8394415c12d225aa9cc87dbedfa64.lock · test-lock-kind:replace
