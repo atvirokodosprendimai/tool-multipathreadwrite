@@ -58,7 +58,8 @@ which keep taking one root per run.
    stderr as `mrw mcp: not serving ENTRY: REASON`; each kept one is announced as
    `mrw mcp: also serving DIR`. The server starts either way. The expanded path must name a directory before cleaning.
    If cleaning would select a different directory (for example through a symlink followed by `..`),
-   the server drops that entry too. It lists each cleaned path once.
+   the server drops that entry too. The file engine must accept the cleaned spelling, including
+   on Windows where the OS can silently discard a trailing dot or space. The server lists each path once.
    Only `$NAME` and `${NAME}` expand: an entry holding any other `$` (`$1`, `$$`, `$@`, an
    unclosed `${`) is dropped, since `os.Expand` would turn it into a directory nobody wrote. A flag
    value is one directory, commas included.
@@ -77,7 +78,7 @@ which keep taking one root per run.
 
 What would make this fail: a call naming B whose read, ack or write lands in A, or a root the launcher
 did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (sixteen cases, three more on Windows, through
-`Serve`) and contract §389 (the built binary, with a real environment variable) each produce both.
+`Serve`) and contract §389 (the built binary with both a flag and a path list in the environment) each produce both.
 
 ## Alternatives Considered
 

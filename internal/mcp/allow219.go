@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/rooted"
 )
 
 // AllowedRoots are the directories the launcher allowed beside the primary
@@ -74,14 +76,22 @@ func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]str
 			dropped = append(dropped, Drop{entry, fmt.Sprintf("not a directory: %s", p)})
 			continue
 		}
-		if clean := filepath.Clean(p); clean != p {
-			other, err := os.Stat(clean)
+		// Check the published spelling with the file engine too. Win32 can
+		// stat a trailing dot or space as if the caller had omitted it.
+		clean := filepath.Clean(p)
+		resolved, err := rooted.Abs(clean)
+		if err != nil {
+			dropped = append(dropped, Drop{entry, err.Error()})
+			continue
+		}
+		if resolved != p {
+			other, err := os.Stat(resolved)
 			if err != nil || !os.SameFile(fi, other) {
 				dropped = append(dropped, Drop{entry, fmt.Sprintf("cleaned path does not name the same directory: %s", clean)})
 				continue
 			}
-			p = clean
 		}
+		p = clean
 		dup := false
 		for _, k := range kept {
 			dup = dup || k == p

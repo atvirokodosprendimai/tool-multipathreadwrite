@@ -12741,15 +12741,20 @@ fi
 # stderr while the server still starts; a directory whose name holds a comma is
 # one entry, not two. A missing component or a link followed by .. must
 # not grant access to the directory reached by cleaning the path first.
-R389="$WORK/r389"; mkdir -p "$R389/a" "$R389/b" "$R389/c" "$R389/b,c"
+# Only the environment list supplies d and e. Read distinct bytes from both.
+R389="$WORK/r389"; mkdir -p "$R389/a" "$R389/b" "$R389/c" "$R389/b,c" "$R389/d" "$R389/e"
 if XDG_STATE_HOME="$WORK/s389" ALLOW389="$R389/b" python3 - "$MRW" "$R389" <<'PY389'
-import json, re, subprocess, sys
+import json, os, re, subprocess, sys
 from pathlib import Path
 binary, base = sys.argv[1:]
 a, b, c = (str(Path(base, n)) for n in "abc")
 for root in (a, b, c):
     Path(root, "f.txt").write_text("x1\nx2\n")
 Path(c, "link").symlink_to(b, target_is_directory=True)
+env_roots = [Path(base, n) for n in "de"]
+os.environ["MRW_MCP_ALLOW"] = os.pathsep.join(map(str, env_roots))
+for directory in env_roots:
+    (directory / "f.txt").write_text("only in " + directory.name + "\n")
 def request(message):
     p = subprocess.run([binary, "--root", a, "mcp", "--enable", "--allow", "$ALLOW389", "--allow", "$NOT_SET_389/x",
                         "--allow", c+"/missing/..", "--allow", c+"/link/..",
@@ -12768,6 +12773,9 @@ def text(r):
     return r["content"][0]["text"]
 i = request(dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2025-06-18")))["instructions"]
 assert "ONE fixed checkout" not in i and "root on each call" in i and len(i.encode()) <= 4096, i
+for directory in env_roots:
+    r = call("read", specs=["f.txt"], root=str(directory))
+    assert not r.get("isError") and "| only in " + directory.name in text(r), r
 page = text(call("read", specs=["f.txt"], root=b))
 ids = re.findall(r"-- ck ([a-f0-9]{16}) open", page)
 assert ids, page

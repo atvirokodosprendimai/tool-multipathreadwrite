@@ -585,7 +585,8 @@ from the server's own environment when it starts, so one registration fits machi
 differ, for example `--allow '$CLAUDE_CONFIG_DIR'`. An entry whose variable is unset or empty, that is
 not absolute, or that is not a directory is dropped and named on stderr, as is one holding any other `$`
 (`$1`, `$@`, an unclosed `${`). The server also drops an entry if cleaning it would select a different
-directory, as can happen with a symbolic link followed by `..`. The server still starts.
+directory, as can happen with a symbolic link followed by `..`. The cleaned path must be usable by
+mrw. On Windows this excludes names ending in a dot or space. The server still starts.
 A `--allow` value is one directory, commas included. A call
 names one of the served roots with the `root` argument of either tool, spelled exactly as the stderr line and
 the argument's description list it, and the whole call then runs in that root: its read, acks, ledger,
