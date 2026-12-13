@@ -55,10 +55,6 @@ const (
 	metaVersion            = "io.modelcontextprotocol/protocolVersion"
 	metaCapabilities       = "io.modelcontextprotocol/clientCapabilities"
 	codeUnsupportedVersion = -32022
-	// cacheTTLMs: the tool list is fixed for the binary's life and the same
-	// for every caller, so an hour of freshness is honest and cacheScope is
-	// "public". A new binary is a new process.
-	cacheTTLMs = 3_600_000
 )
 
 // supportedVersions is every revision mrw speaks, latest first.
@@ -113,18 +109,29 @@ func (e era) decorate(m map[string]any) map[string]any {
 	return m
 }
 
+// Discovery and the tool list share ADR-067's cache hints. Extra roots
+// make the instructions specific to this launch and expose local paths
+// in the schemas, so neither result may be reused across launches.
+func setCacheHints(result map[string]any) {
+	if len(AllowedRoots) > 0 {
+		result["ttlMs"], result["cacheScope"] = 0, "private"
+		return
+	}
+	result["ttlMs"], result["cacheScope"] = 3_600_000, "public"
+}
+
 // discoverResult answers server/discover. It is modern-shaped whatever
 // version the request named, because the method exists only in that era.
 func discoverResult() map[string]any {
-	return map[string]any{
+	result := map[string]any{
 		"resultType":        "complete",
 		"supportedVersions": supportedVersions(),
 		"capabilities":      map[string]any{"tools": map[string]any{}},
 		"_meta":             modernResultMeta(),
 		"instructions":      instructionsText(),
-		"ttlMs":             cacheTTLMs,
-		"cacheScope":        "public",
 	}
+	setCacheHints(result)
+	return result
 }
 
 // JSON-RPC 2.0 error codes, named so a reader does not have to look them up.
@@ -478,8 +485,7 @@ func handle(line string, serveRoot string, release func(), notify func(any)) (re
 			list["tools"] = []tool{}
 		}
 		if e.modern {
-			list["ttlMs"] = cacheTTLMs
-			list["cacheScope"] = "public"
+			setCacheHints(list)
 		}
 		return resultResponse(req.ID, e.decorate(list))
 	default:

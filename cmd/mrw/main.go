@@ -545,11 +545,11 @@ MRW_MCP=on in the server's environment, and restarts the server.`,
 			// not an MCP message, and a server silently bound to the wrong tree
 			// is this subcommand's worst failure — every refusal it then gives
 			// is correct and about a repository nobody asked about.
-			if abs, err := filepath.Abs(root); err == nil {
-				fmt.Fprintf(os.Stderr, "mrw mcp: serving %s (from %s)\n", abs, src)
-			} else {
-				fmt.Fprintf(os.Stderr, "mrw mcp: serving %s (from %s)\n", root, src)
+			primary, err := filepath.Abs(root)
+			if err != nil {
+				primary = root
 			}
+			fmt.Fprintf(os.Stderr, "mrw mcp: serving %s (from %s)\n", primary, src)
 			// ADR-219: the launcher's allow-list, named the same way, each
 			// entry it could not use named with its reason.
 			entries := cmd.StringSlice("allow")
@@ -557,11 +557,16 @@ MRW_MCP=on in the server's environment, and restarts the server.`,
 				entries = append(entries, filepath.SplitList(v)...)
 			}
 			allowed, dropped := mcp.ResolveAllowed(entries, os.LookupEnv)
+			// A repeated primary path adds no root and must keep the original handshake.
+			allowed = slices.DeleteFunc(allowed, func(p string) bool { return p == primary })
 			mcp.AllowedRoots = allowed
 			for _, a := range allowed {
 				fmt.Fprintf(os.Stderr, "mrw mcp: also serving %s (from --allow or MRW_MCP_ALLOW)\n", a)
 			}
 			for _, d := range dropped {
+				if !utf8.ValidString(d.Entry) {
+					d.Entry = strconv.Quote(d.Entry)
+				}
 				fmt.Fprintf(os.Stderr, "mrw mcp: not serving %s: %s\n", d.Entry, d.Reason)
 			}
 			// The wire reports the same version the binary does, so a host

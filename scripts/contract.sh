@@ -12752,16 +12752,24 @@ for root in (a, b, c):
     Path(root, "f.txt").write_text("x1\nx2\n")
 Path(c, "link").symlink_to(b, target_is_directory=True)
 env_roots = [Path(base, n) for n in "de"]
+# A duplicate of the primary path alone must keep the original handshake.
+hello = dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2025-06-18"))
+dup = subprocess.run([binary, "--root", a, "mcp", "--enable", "--allow", a+"/."],
+                     env={**os.environ, "MRW_MCP_ALLOW": a}, input=json.dumps(hello)+"\n",
+                     capture_output=True, check=True, text=True, timeout=15)
+assert "also serving" not in dup.stderr and "ONE fixed checkout" in json.loads(dup.stdout)["result"]["instructions"]
 os.environ["MRW_MCP_ALLOW"] = os.pathsep.join(map(str, env_roots))
+os.environb[b"BAD389"] = os.fsencode(c) + b"/bad-\xff"
 for directory in env_roots:
     (directory / "f.txt").write_text("only in " + directory.name + "\n")
 def request(message):
     p = subprocess.run([binary, "--root", a, "mcp", "--enable", "--allow", "$ALLOW389", "--allow", "$NOT_SET_389/x",
-                        "--allow", c+"/missing/..", "--allow", c+"/link/..",
+                        "--allow", c+"/missing/..", "--allow", c+"/link/..", "--allow", "$BAD389",
                         "--allow", "$ALLOW389/$1", "--allow", str(Path(base, "b,c"))],
                        input=json.dumps(message)+"\n", check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, timeout=15)
     assert "also serving " + b + " " in p.stderr and "not serving $NOT_SET_389/x: unset or empty: NOT_SET_389" in p.stderr, p.stderr
+    assert "not serving $BAD389:" in p.stderr and "UTF-8" in p.stderr, p.stderr
     for entry in (c+"/missing/..", c+"/link/.."):
         assert "not serving " + entry + ":" in p.stderr, p.stderr
     assert "not serving $ALLOW389/$1: a $ that is not" in p.stderr, p.stderr
@@ -12771,7 +12779,11 @@ def call(tool, **args):
     return request(dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="mrw_"+tool, arguments=args)))
 def text(r):
     return r["content"][0]["text"]
-i = request(dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2025-06-18")))["instructions"]
+meta = {"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}}
+for method in ("server/discover", "tools/list"):
+    result = request(dict(jsonrpc="2.0", id=1, method=method, params={"_meta":meta}))
+    assert result["cacheScope"] == "private" and result["ttlMs"] == 0, method
+i = request(hello)["instructions"]
 assert "ONE fixed checkout" not in i and "root on each call" in i and len(i.encode()) <= 4096, i
 for directory in env_roots:
     r = call("read", specs=["f.txt"], root=str(directory))

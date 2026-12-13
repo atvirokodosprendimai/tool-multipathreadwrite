@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/rooted"
 )
@@ -60,6 +61,12 @@ func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]str
 			dropped = append(dropped, Drop{entry, "unset or empty: " + strings.Join(unset, ", ")})
 			continue
 		}
+		// JSON would replace an invalid byte with U+FFFD. A client copying
+		// that name could select a different directory.
+		if !utf8.ValidString(p) {
+			dropped = append(dropped, Drop{entry, "the expanded path is not valid UTF-8"})
+			continue
+		}
 		// filepath.IsAbs, not rooted.IsRooted: on Windows IsRooted accepts
 		// C:dir, \dir and /dir, which name a place relative to the current
 		// drive or its working directory; an allowed root must be fully
@@ -76,14 +83,14 @@ func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]str
 			dropped = append(dropped, Drop{entry, fmt.Sprintf("not a directory: %s", p)})
 			continue
 		}
-		// Check the published spelling with the file engine too. Win32 can
-		// stat a trailing dot or space as if the caller had omitted it.
-		clean := filepath.Clean(p)
-		resolved, err := rooted.Abs(clean)
+		// Let the engine see the original components. On Windows, cleaning
+		// first can hide a trailing dot or space before a .. component.
+		resolved, err := rooted.Abs(p)
 		if err != nil {
 			dropped = append(dropped, Drop{entry, err.Error()})
 			continue
 		}
+		clean := filepath.Clean(p)
 		if resolved != p {
 			other, err := os.Stat(resolved)
 			if err != nil || !os.SameFile(fi, other) {

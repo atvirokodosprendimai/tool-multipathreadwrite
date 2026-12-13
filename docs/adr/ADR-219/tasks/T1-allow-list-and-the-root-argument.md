@@ -22,9 +22,10 @@ picks one of the served roots, the whole call then running in it.
 |------|--------|-----|
 | `internal/mcp/allow219.go` | add | `ResolveAllowed`: split, expand `$VAR`, judge each entry (absolute, a directory), name each drop |
 | `internal/mcp/allow219_test.go` | add | the cases below, through `Serve` |
+| `internal/mcp/allow219_followup_test.go` | add | cover UTF-8 paths and launch-specific cache hints |
 | `internal/mcp/allow219_windows_test.go` | add | refuse aliases the file engine rejects |
 | `internal/mcp/tools.go` | edit | `callToolCtx` takes the call's `root`, checks it against the served roots, runs the tool in it |
-| `internal/mcp/mcp.go` | edit | `root` declared on both tools' input schemas (ADR-093 refuses an undeclared one), its description listing the roots |
+| `internal/mcp/mcp.go` | edit | both schemas list the allowed roots, with private cache hints when the list includes extra roots |
 | `internal/mcp/allow219.go` (`rootDescription`) | add | `--allow DIR`, `MRW_MCP_ALLOW` and the allowed roots |
 | `internal/mcp/instructions.go` | edit | describe the roots available in this launch within the handshake budget |
 | `internal/mcp/mcp_test.go` | edit | ADR-019 T3's surface test retargeted to ADR-219; the routing test no longer reads `--root` as a CLI exclusive the schema must lack |
@@ -133,3 +134,5 @@ A served root other than the one named answers a call; or an engine package woul
 - 2026-12-13 · 2be455ea* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:756
 - 2026-12-13 · 2be455ea* · exit 0 · `adr-verify --relock --replace-hashes` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:11 · test-lock-sha256:c4d5f7225c83f8a543c3e913dec646ce3c5242d3f8f3587cb2f9a808a53da40c · test-lock-file:docs/adr/locks/c4d5f7225c83f8a543c3e913dec646ce3c5242d3f8f3587cb2f9a808a53da40c.lock · test-lock-kind:replace
 - 2026-12-13 · 83f09546* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:1662
+- 2026-12-13 · 880522e3* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:2093
+- 2026-12-13 · 880522e3* · exit 0 · `out="$(mktemp)" \ …` · acceptance-sha256:8e3b168b0d31637a48e5fd5a08c1ee3681f1f2d247371d0458a2e115a84d723a · ms:1704

@@ -5,11 +5,11 @@
 **Date:** 2026-12-13
 **Owner:** Zy
 **Spec:** None — no spec stage
-**Cross-references:** ADR-004, ADR-011, ADR-016, ADR-017, ADR-018, ADR-019, ADR-031, ADR-075, ADR-093, ADR-111, ADR-170, `docs/adr/BACKLOG.md`
+**Cross-references:** ADR-004, ADR-011, ADR-016, ADR-017, ADR-018, ADR-019, ADR-031, ADR-067, ADR-075, ADR-093, ADR-111, ADR-170, `docs/adr/BACKLOG.md`
 **Governs:** `internal/mcp/allow219.go`, `internal/mcp/tools.go`, `internal/mcp/mcp.go`, `internal/mcp/instructions.go`, `cmd/mrw/main.go`
 **Enforced-by:** `internal/mcp/allow219_test.go::TestACallNamesAnAllowedRootAndUsesItsLedger`
-**Invalidates:** ADR-019 — Fork 3 ("`mrw mcp` stays single-root") and its Served-path sentence "One process, one root, one ledger", together with the clause of T3's test that no tool declares a `root`. Decision 1 (one root per run, one ledger per that root) is kept, per call.
-**Served-path change:** `mrw mcp --allow DIR` (repeatable) and `MRW_MCP_ALLOW` name more directories the server may serve, each expanded from mrw's environment at start; `mrw_read` and `mrw_write` take an optional `root` naming one of them, and the call then runs in that root exactly as a server launched with `--root` there would. Without `--allow` and `MRW_MCP_ALLOW` a call that sends no `root` is answered as before. Both input schemas gain one property. Only a server with extra roots changes its handshake.
+**Invalidates:** ADR-019 — Fork 3 ("`mrw mcp` stays single-root") and its Served-path sentence "One process, one root, one ledger", together with the clause of T3's test that no tool declares a `root`. Decision 1 (one root per run, one ledger per that root) is kept, per call. ADR-067 Decision 4's public cache hints apply only to launches without extra roots.
+**Served-path change:** `mrw mcp --allow DIR` (repeatable) and `MRW_MCP_ALLOW` name more directories the server may serve, each expanded from mrw's environment at start; `mrw_read` and `mrw_write` take an optional `root` naming one of them, and the call then runs in that root exactly as a server launched with `--root` there would. Without `--allow` and `MRW_MCP_ALLOW` a call that sends no `root` is answered as before. Both input schemas gain one property. Only a server with extra roots changes its handshake and marks its modern discovery and tool list private with zero freshness.
 
 ## Context
 
@@ -59,7 +59,9 @@ which keep taking one root per run.
    `mrw mcp: also serving DIR`. The server starts either way. The expanded path must name a directory before cleaning.
    If cleaning would select a different directory (for example through a symlink followed by `..`),
    the server drops that entry too. The file engine must accept the cleaned spelling, including
-   on Windows where the OS can silently discard a trailing dot or space. The server lists each path once.
+   on Windows where the OS can silently discard a trailing dot or space. An expanded path must be
+   valid UTF-8 to round-trip through JSON. The primary spelling is already served and each extra
+   spelling is listed once.
    Only `$NAME` and `${NAME}` expand: an entry holding any other `$` (`$1`, `$$`, `$@`, an
    unclosed `${`) is dropped, since `os.Expand` would turn it into a directory nobody wrote. A flag
    value is one directory, commas included.
@@ -74,7 +76,10 @@ which keep taking one root per run.
    launcher allows extra roots, the instructions replace the claim of one fixed checkout with a
    reminder to send `root` on each call. Both fit the 4096-byte bound (ADR-037). Each tool's `root`
    description lists the extra roots and says only the launcher adds them (`mrw mcp --allow DIR`
-   or `MRW_MCP_ALLOW`).
+   or `MRW_MCP_ALLOW`). Extra roots make both the instructions and the tool list specific to this
+   launch. Modern `server/discover` and `tools/list` then carry `cacheScope` `private` and `ttlMs` 0
+   so clients have no permission to share the paths or reuse stale launch information. Without extra
+   roots the hints stay `public` and 3600000, and legacy answers still carry neither field.
 
 What would make this fail: a call naming B whose read, ack or write lands in A, or a root the launcher
 did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (sixteen cases, three more on Windows, through
@@ -106,6 +111,7 @@ None — internal to `internal/mcp` and the `mrw mcp` subcommand of `cmd/mrw`. T
 | environment | `MRW_MCP_ALLOW`, a path list | the launcher | `mcp.ResolveAllowed` |
 | `mrw_read`, `mrw_write` input schema | optional `root` (string or null), compared exactly as published; its description says to repeat it on every follow-up call | `internal/mcp/mcp.go`, `internal/mcp/allow219.go` | MCP hosts and models |
 | startup lines on stderr | `also serving DIR`, `not serving ENTRY: REASON` | `cmd/mrw/main.go` | the host log |
+| modern caching hints | private with zero freshness for extra roots | `internal/mcp/mcp.go` | MCP clients |
 | handshake | a server with extra roots tells callers to repeat `root` | `internal/mcp/instructions.go` | MCP hosts and models |
 | `root` property description | names `--allow DIR`, `MRW_MCP_ALLOW` and the allowed roots | `internal/mcp/allow219.go` | MCP hosts and models |
 
