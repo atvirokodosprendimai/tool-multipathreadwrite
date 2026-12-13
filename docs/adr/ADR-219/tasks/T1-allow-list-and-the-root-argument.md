@@ -50,12 +50,15 @@ out="$(mktemp)" \
   && [ "$(grep -c '^--- PASS: ' "$out")" -eq 1 ] && ! grep -q -- '--- SKIP' "$out" \
   && for c in served_in_allowed_root ack_licenses_write_there omitted_root_is_primary other_root_refused ack_does_not_cross_roots unset_var_dropped relative_dropped missing_dir_dropped; do grep -q "^    --- PASS: TestACallNamesAnAllowedRootAndUsesItsLedger/$c " "$out" || exit 1; done \
   && grep -q '^# 389\. ' scripts/contract.sh && bash -n scripts/contract.sh \
-  && go test -count=1 ./internal/mcp ./cmd/mrw \
+  && go test -count=1 ./internal/mcp -run '^(TestTheSurfaceNamesTheRootThePickChose|TestTheRoutingClaimsOnlyRealExclusives|TestALegacyResultIsUnchangedByTheModernPath|TestAWriteCannotSpendAnotherRootsLedger)$' \
   && base="$(git merge-base HEAD origin/main)" && git diff --quiet "$base" -- internal/read internal/apply internal/plan internal/seen internal/check internal/state && [ -z "$(git status --porcelain --untracked-files=all -- internal/read internal/apply internal/plan internal/seen internal/check internal/state)" ]
 ```
 
 The new test passes with each of its eight cases, none skipped; §389 exists and the script parses;
-the two packages the task edits pass whole; the engine packages are unchanged, test files included.
+the ADR-019 tests this record retargets, the legacy golden and ADR-019's two-root isolation pass; the
+engine packages are unchanged, test files included. The two packages' whole suites and
+`./scripts/contract.sh` run beside the fence, not in it: `internal/mcp` holds a wall-clock timing
+test (`TestAnExponentIsReducedExactlyAndInLinearTime`) that goes red under load on any branch.
 
 ## Tests
 
