@@ -469,27 +469,44 @@ func TestCheckpointsAreNotADenseSequence(t *testing.T) {
 	}
 }
 
-// TestThePendingStoreIsBounded gives the cap an oracle. T1 marked the bound
-// [proof: mutation] with no mutant against it, and disabling eviction was
-// observed by nothing (sixth review of PR #132).
+// holdCheckpoints fills the store through the same path as one served answer.
+func holdCheckpoints(t *testing.T, root, sha string, count int) []string {
+	t.Helper()
+	ids := make([]string, count)
+	spans := make(map[string][2]int, count)
+	for i := range ids {
+		ids[i] = checkpoint()
+		spans[ids[i]] = [2]int{1, 1}
+	}
+	if err := hold(root, "f.txt", sha, spans); err != nil {
+		t.Fatal(err)
+	}
+	return ids
+}
+
 func TestThePendingStoreIsBounded(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
 	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("x\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < maxPending+64; i++ {
-		spans := map[string][2]int{checkpoint(): {i + 1, i + 1}}
-		if err := hold(root, "f.txt", "deadbeef", spans); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// The oldest batch exactly matches the overflow. Map iteration order
+	// within a batch cannot affect which checkpoints must survive.
+	const overflow = 64
+	holdCheckpoints(t, root, "deadbeef", overflow)
+	kept := holdCheckpoints(t, root, "deadbeef", maxPending-overflow)
+	fresh := holdCheckpoints(t, root, "deadbeef", overflow)
 	store, err := loadPending(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(store) > maxPending {
-		t.Errorf("the pending store holds %d entries, over the %d bound — a caller that never acknowledges grows it without limit", len(store), maxPending)
+	if len(store) != maxPending {
+		t.Fatalf("after overflow the store holds %d checkpoints, want %d", len(store), maxPending)
+	}
+	for _, id := range append(kept, fresh...) {
+		if _, ok := store[id]; !ok {
+			t.Fatalf("dropped checkpoint %s instead of one from the oldest batch", id)
+		}
 	}
 }
 

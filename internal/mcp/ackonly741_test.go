@@ -144,12 +144,9 @@ func TestAnAnswerRefusedForItsSizeAfterTheReadPromotesNoAcknowledgement(t *testi
 // serve.
 func TestAReadThatEvictsTheCheckpointItAcknowledgesStillPromotesIt(t *testing.T) {
 	root, spans, sum := fixture741(t)
-	for i := 0; i < maxPending/3+2; i++ {
-		_, more := interleave(served(1, 500), nil)
-		if err := hold(root, "f.txt", sum, more); err != nil {
-			t.Fatal(err)
-		}
-	}
+	// Fill the remaining slots in one answer, leaving the oldest span
+	// from the original read next in line for eviction.
+	holdCheckpoints(t, root, sum, maxPending-len(spans))
 	store, err := loadPending(root)
 	if err != nil || len(store) != maxPending {
 		t.Fatalf("the store holds %d entries (%v), want %d", len(store), err, maxPending)
@@ -161,7 +158,6 @@ func TestAReadThatEvictsTheCheckpointItAcknowledgesStillPromotesIt(t *testing.T)
 		}
 	}
 	span := [2]int{store[oldest].Start, store[oldest].End}
-	_ = spans
 	if res := call(t, root, "mrw_read", map[string]any{"specs": []string{"f.txt:1-3"}, "ack": []string{oldest}}); res["isError"] == true {
 		t.Fatalf("the read failed: %v", res)
 	}
