@@ -468,8 +468,11 @@ func main() {
 // more caller of the same functions rather than a second engine.
 func mcpCmd() *cli.Command {
 	return &cli.Command{
-		Name:  "mcp",
-		Usage: "serve mrw over the Model Context Protocol on stdio",
+		Name: "mcp",
+		// ADR-219: an --allow value is one directory, commas included; the
+		// parser's default would split "/srv/a,b" into two entries.
+		DisableSliceFlagSeparator: true,
+		Usage:                     "serve mrw over the Model Context Protocol on stdio",
 		Description: `Speaks newline-delimited JSON-RPC 2.0 on stdin and stdout, which is
 what an MCP host connects to. There is no socket and nothing listens on a port.
 
@@ -493,6 +496,10 @@ MRW_MCP=on in the server's environment, and restarts the server.`,
 				Name:  "max-result-chars",
 				Value: mcp.DefaultMaxResultChars,
 				Usage: "produce no tool result larger than `N` characters, advertised to the host in _meta and enforced on BOTH tools. Zero means zero: omit the flag to take the default. Also settable as MRW_MAX_RESULT_CHARS, which the flag overrides",
+			},
+			&cli.StringSliceFlag{
+				Name:  "allow",
+				Usage: "also serve `DIR`, repeatable (ADR-219): a call names it with the root argument and then runs wholly in it, its ledger and check included. $VAR and ${VAR} expand from this process's environment; an entry whose variable is unset or empty, that is not absolute, or that is not a directory is dropped and named on stderr. MRW_MCP_ALLOW adds a list of the same, split like PATH",
 			},
 		},
 		Action: func(_ context.Context, cmd *cli.Command) error {
@@ -538,10 +545,29 @@ MRW_MCP=on in the server's environment, and restarts the server.`,
 			// not an MCP message, and a server silently bound to the wrong tree
 			// is this subcommand's worst failure — every refusal it then gives
 			// is correct and about a repository nobody asked about.
-			if abs, err := filepath.Abs(root); err == nil {
-				fmt.Fprintf(os.Stderr, "mrw mcp: serving %s (from %s)\n", abs, src)
-			} else {
-				fmt.Fprintf(os.Stderr, "mrw mcp: serving %s (from %s)\n", root, src)
+			primary, err := filepath.Abs(root)
+			if err != nil {
+				primary = root
+			}
+			fmt.Fprintf(os.Stderr, "mrw mcp: serving %s (from %s)\n", primary, src)
+			// ADR-219: the launcher's allow-list, named the same way, each
+			// entry it could not use named with its reason.
+			entries := cmd.StringSlice("allow")
+			if v, ok := os.LookupEnv("MRW_MCP_ALLOW"); ok {
+				entries = append(entries, filepath.SplitList(v)...)
+			}
+			allowed, dropped := mcp.ResolveAllowed(entries, os.LookupEnv)
+			// A repeated primary path adds no root and must keep the original handshake.
+			allowed = slices.DeleteFunc(allowed, func(p string) bool { return p == primary })
+			mcp.AllowedRoots = allowed
+			for _, a := range allowed {
+				fmt.Fprintf(os.Stderr, "mrw mcp: also serving %s (from --allow or MRW_MCP_ALLOW)\n", a)
+			}
+			for _, d := range dropped {
+				if !utf8.ValidString(d.Entry) {
+					d.Entry = strconv.Quote(d.Entry)
+				}
+				fmt.Fprintf(os.Stderr, "mrw mcp: not serving %s: %s\n", d.Entry, d.Reason)
 			}
 			// The wire reports the same version the binary does, so a host
 			// showing "mrw 0.0.14" is never talking to a different build.

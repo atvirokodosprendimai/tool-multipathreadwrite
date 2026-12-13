@@ -579,6 +579,22 @@ Without `--root`, the server uses `CLAUDE_PROJECT_DIR` when the host sets it,
 else its working directory. A silent fallback to `/` or `$HOME` is refused
 (exit 2). An explicit `--root` is always honoured, including `--root /`.
 
+Beside its root, the launcher may allow more directories (ADR-219): `mrw mcp --enable --allow DIR`,
+repeatable, and `MRW_MCP_ALLOW`, a list split like `PATH`. Each entry must be a fully qualified path once expanded (on Windows a drive and a separator, or a UNC share) and has `$VAR` and `${VAR}` expanded
+from the server's own environment when it starts, so one registration fits machines whose directories
+differ, for example `--allow '$CLAUDE_CONFIG_DIR'`. An entry whose variable is unset or empty, that is
+not absolute, or that is not a directory is dropped and named on stderr, as is one holding any other `$`
+(`$1`, `$@`, an unclosed `${`). The server also drops an entry if cleaning it would select a different
+directory, as can happen with a symbolic link followed by `..`. The cleaned path must be usable by
+mrw and valid UTF-8 for JSON. On Windows this excludes names ending in a dot or space. The server still starts.
+Repeating the primary path adds no root. With extra roots, modern `tools/list` and `server/discover`
+responses are marked private with `ttlMs` set to 0.
+A `--allow` value is one directory, commas included. A call
+names one of the served roots with the `root` argument of either tool, spelled exactly as the stderr line and
+the argument's description list it, and the whole call then runs in that root: its read, acks, ledger,
+write and check; send the same `root` again on every follow-up (a `next_read` page, an index's `after`, the call that sends its acks). Omitted or null, `root` is the server's own root; any other value is refused before anything is
+served or written. Only the launcher adds a root, and a plan never spans two.
+
 An ordinary read of an empty file has no numbered lines to acknowledge.
 To edit it, call `mrw_read` with `{ "specs": ["empty.txt"], "quiet": true }`
 first. A quiet read licenses the requested content without showing it.

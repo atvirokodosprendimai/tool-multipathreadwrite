@@ -584,11 +584,12 @@ func TestTheSurfaceSaysTheCLIIsRicher(t *testing.T) {
 	}
 }
 
-// TestTheSurfaceNamesTheRootThePickChose is ADR-019 T3. Pick A points this
-// surface with launch --root DIR mcp. TestTheSurfaceSaysTheCLIIsRicher already
-// greps --root and ONE fixed checkout — those name the CLI and the reach
-// sentence. This asserts how THIS process is pointed, and that a call cannot
-// invent a root.
+// TestTheSurfaceNamesTheRootThePickChose is ADR-019 T3, retargeted by ADR-219.
+// The launch --root DIR mcp still points this surface at ONE fixed checkout;
+// ADR-219 lets the launcher allow more roots with --allow DIR, and a call
+// names one with root. TestTheSurfaceSaysTheCLIIsRicher greps --root and ONE
+// fixed checkout for the CLI's reach. This asserts how THIS process is
+// pointed, and that root is a choice among the served roots, not a new one.
 func TestTheSurfaceNamesTheRootThePickChose(t *testing.T) {
 	lines := serve(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`)
 	res, ok := decode(t, lines[0])["result"].(map[string]any)
@@ -600,16 +601,29 @@ func TestTheSurfaceNamesTheRootThePickChose(t *testing.T) {
 		t.Error("the instructions do not name launch --root DIR mcp as how this surface is pointed")
 	}
 	if !strings.Contains(strings.ToLower(got), "one fixed checkout") {
-		t.Error("pick A keeps ONE fixed checkout; the handshake dropped it")
+		t.Error("the launch root is still ONE fixed checkout; the handshake dropped it")
 	}
 	if strings.Contains(got, "roots/list") {
-		t.Error("the handshake mentions roots/list; pick A does not take that")
+		t.Error("the handshake mentions roots/list; neither pick takes that")
+	}
+
+	old := AllowedRoots
+	AllowedRoots = []string{t.TempDir()}
+	t.Cleanup(func() { AllowedRoots = old })
+	multi := instructionsText()
+	if strings.Contains(strings.ToLower(multi), "one fixed checkout") || !strings.Contains(multi, "root on each call") {
+		t.Errorf("the multi-root handshake must tell the caller how to select a root:\n%s", multi)
+	}
+	if len(multi) > maxInstructionsChars {
+		t.Errorf("multi-root handshake is %d bytes, over %d", len(multi), maxInstructionsChars)
 	}
 	for _, tl := range tools() {
 		schema, _ := tl.InputSchema.(map[string]any)
 		props, _ := schema["properties"].(map[string]any)
-		if _, ok := props["root"]; ok {
-			t.Errorf("%s advertises a per-call root; pick A has none", tl.Name)
+		p, _ := props["root"].(map[string]any)
+		d, _ := p["description"].(string)
+		if !strings.Contains(d, "Omitted or null: the server's own root") || !strings.Contains(d, "mrw mcp --allow DIR") || !strings.Contains(d, "Send the same root again on every follow-up") {
+			t.Errorf("%s does not declare root as a choice among the roots the launcher allows: %v", tl.Name, props["root"])
 		}
 	}
 }
@@ -760,6 +774,12 @@ func TestTheRoutingClaimsOnlyRealExclusives(t *testing.T) {
 	for _, m := range regexp.MustCompile(`--[a-z][a-z-]+`).FindAllString(got, -1) {
 		flag := strings.TrimPrefix(m, "--")
 		arg := strings.ReplaceAll(flag, "-", "_")
+		// ADR-219: root picks among the roots the launcher allowed, while
+		// `mrw --root DIR read` reaches any checkout, so the routing's claim
+		// about --root is still one this surface cannot match.
+		if flag == "root" {
+			continue
+		}
 		if _, declared := props[arg]; declared {
 			t.Errorf("the wire names %q as something the CLI has, but mrw_read declares an argument %q — the routing is telling callers to leave a surface that has it", m, arg)
 		}
