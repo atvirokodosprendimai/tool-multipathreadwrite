@@ -66,10 +66,21 @@ func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]str
 			dropped = append(dropped, Drop{entry, fmt.Sprintf("not an absolute path: %s", p)})
 			continue
 		}
-		p = filepath.Clean(p)
-		if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+		// Cleaning first could erase a missing component or change where
+		// link/.. leads. Publish a cleaned name only for the directory
+		// the launcher actually named.
+		fi, err := os.Stat(p)
+		if err != nil || !fi.IsDir() {
 			dropped = append(dropped, Drop{entry, fmt.Sprintf("not a directory: %s", p)})
 			continue
+		}
+		if clean := filepath.Clean(p); clean != p {
+			other, err := os.Stat(clean)
+			if err != nil || !os.SameFile(fi, other) {
+				dropped = append(dropped, Drop{entry, fmt.Sprintf("cleaned path does not name the same directory: %s", clean)})
+				continue
+			}
+			p = clean
 		}
 		dup := false
 		for _, k := range kept {

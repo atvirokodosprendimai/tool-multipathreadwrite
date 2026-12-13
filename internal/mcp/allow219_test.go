@@ -139,10 +139,37 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 	// The served roots are compared as spelled: a spelling that only cleans to
 	// one of them is refused, never resolved.
 	t.Run("spelling_is_exact", func(t *testing.T) {
-		for _, root := range []string{filepath.Join(rootC, "missing") + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(rootB), rootB + string(filepath.Separator)} {
+		sep := string(filepath.Separator)
+		alias := filepath.Join(filepath.Dir(rootB), "missing") + sep + ".." + sep + filepath.Base(rootB)
+		if filepath.Clean(alias) != rootB {
+			t.Fatalf("bad fixture: %q must clean to %q", alias, rootB)
+		}
+		for _, root := range []string{alias, rootB + sep} {
 			res := call(t, rootA, "mrw_read", map[string]any{"specs": []any{"f.txt"}, "root": root})
 			if res["isError"] != true {
 				t.Fatalf("root %q, a spelling that is not listed, was served: %v", root, res)
+			}
+		}
+	})
+	t.Run("cleaning_preserves_the_directory", func(t *testing.T) {
+		// Cleaning is fine when the spelling still selects the same directory.
+		same := rootB + string(filepath.Separator) + "."
+		got, dropped := ResolveAllowed([]string{same, rootB}, os.LookupEnv)
+		if len(got) != 1 || got[0] != rootB || len(dropped) != 0 {
+			t.Fatalf("ResolveAllowed(%q, %q) = %v, dropped %v", same, rootB, got, dropped)
+		}
+		if runtime.GOOS == "windows" {
+			return // Win32 normalises .. before the filesystem walk.
+		}
+		// link/.. reaches the parent of B. Cleaning the name first would
+		// grant access to C, as would erasing a missing component.
+		if err := os.Symlink(rootB, filepath.Join(rootC, "link")); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{rootC + "/missing/..", rootC + "/link/.."} {
+			got, dropped := ResolveAllowed([]string{path}, os.LookupEnv)
+			if len(got) != 0 || len(dropped) != 1 || dropped[0].Entry != path {
+				t.Errorf("ResolveAllowed(%q) = %v, dropped %v; want a drop", path, got, dropped)
 			}
 		}
 	})

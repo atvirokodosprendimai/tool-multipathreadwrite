@@ -78,6 +78,10 @@ func instructionsText() string {
 	if ToolsOff {
 		return toolsOffInstructions
 	}
+	scope := "This surface serves ONE fixed checkout,\nchosen at launch with `--root DIR mcp`."
+	if len(AllowedRoots) > 0 {
+		scope = "For other roots allowed at launch, send root on each call."
+	}
 	return guide.Shared() + "\n\n" + guide.WhyAllOrNothing() + "\n\n" + fmt.Sprintf(`Recipes:
 1. the same change at many sites, none in context: mrw_write with grep and sub (grep \bOld\b, sub New)
 2. see each change: the same with dry_run true
@@ -91,8 +95,7 @@ func instructionsText() string {
 sub or rewrite on mrw_read returns a licensed plan: send it as plan.
 
 WHICH SURFACE. CLI has --context, --then-sh and more;
-`+"`mrw --root DIR read`"+` reaches ANY checkout. This surface serves ONE fixed checkout,
-chosen at launch with `+"`--root DIR mcp`"+`. With a shell prefer the CLI; prefer this one
+`+"`mrw --root DIR read`"+` reaches ANY checkout. %s With a shell prefer the CLI; prefer this one
 with none; one writer per checkout.
 
 READING. mrw_read takes specs: a path, path:N-M, path:A,+N (A plus the N lines
@@ -133,5 +136,5 @@ dry_run true: same receipt, no write.
 
 Both tools cap the ENCODED answer at the ceiling _meta names; an oversized write
 receipt drops the check's tail, then ok and skipped verdicts, then UNWRITTEN files, and says so in elided.
-`, exampleReadSpecs, AckRule, examplePlan)
+`, scope, exampleReadSpecs, AckRule, examplePlan)
 }

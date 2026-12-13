@@ -12739,7 +12739,8 @@ fi
 # refused naming the served roots, nothing written; an entry whose variable is
 # unset, or that holds a $ other than $NAME or ${NAME}, is dropped and named on
 # stderr while the server still starts; a directory whose name holds a comma is
-# one entry, not two.
+# one entry, not two. A missing component or a link followed by .. must
+# not grant access to the directory reached by cleaning the path first.
 R389="$WORK/r389"; mkdir -p "$R389/a" "$R389/b" "$R389/c" "$R389/b,c"
 if XDG_STATE_HOME="$WORK/s389" ALLOW389="$R389/b" python3 - "$MRW" "$R389" <<'PY389'
 import json, re, subprocess, sys
@@ -12748,18 +12749,25 @@ binary, base = sys.argv[1:]
 a, b, c = (str(Path(base, n)) for n in "abc")
 for root in (a, b, c):
     Path(root, "f.txt").write_text("x1\nx2\n")
-def call(tool, **args):
-    message = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="mrw_"+tool, arguments=args))
+Path(c, "link").symlink_to(b, target_is_directory=True)
+def request(message):
     p = subprocess.run([binary, "--root", a, "mcp", "--enable", "--allow", "$ALLOW389", "--allow", "$NOT_SET_389/x",
+                        "--allow", c+"/missing/..", "--allow", c+"/link/..",
                         "--allow", "$ALLOW389/$1", "--allow", str(Path(base, "b,c"))],
                        input=json.dumps(message)+"\n", check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                        text=True, timeout=15)
     assert "also serving " + b + " " in p.stderr and "not serving $NOT_SET_389/x: unset or empty: NOT_SET_389" in p.stderr, p.stderr
+    for entry in (c+"/missing/..", c+"/link/.."):
+        assert "not serving " + entry + ":" in p.stderr, p.stderr
     assert "not serving $ALLOW389/$1: a $ that is not" in p.stderr, p.stderr
     assert "also serving " + str(Path(base, "b,c")) + " " in p.stderr and "not an absolute path" not in p.stderr, p.stderr
     return json.loads(p.stdout)["result"]
+def call(tool, **args):
+    return request(dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name="mrw_"+tool, arguments=args)))
 def text(r):
     return r["content"][0]["text"]
+i = request(dict(jsonrpc="2.0", id=1, method="initialize", params=dict(protocolVersion="2025-06-18")))["instructions"]
+assert "ONE fixed checkout" not in i and "root on each call" in i and len(i.encode()) <= 4096, i
 page = text(call("read", specs=["f.txt"], root=b))
 ids = re.findall(r"-- ck ([a-f0-9]{16}) open", page)
 assert ids, page

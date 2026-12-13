@@ -1,15 +1,15 @@
 # ADR-219: `mrw mcp` serves the roots its launcher allows
 
 **Status:** Accepted
-**Accepted by:** Zy, 2026-12-13, in the session that asked for it: the allow-list set by the launcher, expanded per machine, and a per-call `root` among the served roots, as this record states them; then the go for the READY lane after the PoC result.
+**Accepted by:** Zy, 2026-12-13, in the session that asked for it: the allow-list set by the launcher, expanded per machine, and a per-call `root` among the served roots, as this record states them; then the go for the READY lane after the PoC result. During PR #835 review Zy confirmed the handshake change for multi-root launches only, within 4096 bytes.
 **Date:** 2026-12-13
 **Owner:** Zy
 **Spec:** None — no spec stage
 **Cross-references:** ADR-004, ADR-011, ADR-016, ADR-017, ADR-018, ADR-019, ADR-031, ADR-075, ADR-093, ADR-111, ADR-170, `docs/adr/BACKLOG.md`
-**Governs:** `internal/mcp/allow219.go`, `internal/mcp/tools.go`, `internal/mcp/mcp.go`, `cmd/mrw/main.go`
+**Governs:** `internal/mcp/allow219.go`, `internal/mcp/tools.go`, `internal/mcp/mcp.go`, `internal/mcp/instructions.go`, `cmd/mrw/main.go`
 **Enforced-by:** `internal/mcp/allow219_test.go::TestACallNamesAnAllowedRootAndUsesItsLedger`
 **Invalidates:** ADR-019 — Fork 3 ("`mrw mcp` stays single-root") and its Served-path sentence "One process, one root, one ledger", together with the clause of T3's test that no tool declares a `root`. Decision 1 (one root per run, one ledger per that root) is kept, per call.
-**Served-path change:** `mrw mcp --allow DIR` (repeatable) and `MRW_MCP_ALLOW` name more directories the server may serve, each expanded from mrw's environment at start; `mrw_read` and `mrw_write` take an optional `root` naming one of them, and the call then runs in that root exactly as a server launched with `--root` there would. Without `--allow` and `MRW_MCP_ALLOW` a call that sends no `root` is answered as before; both input schemas gain one property, and the handshake is unchanged.
+**Served-path change:** `mrw mcp --allow DIR` (repeatable) and `MRW_MCP_ALLOW` name more directories the server may serve, each expanded from mrw's environment at start; `mrw_read` and `mrw_write` take an optional `root` naming one of them, and the call then runs in that root exactly as a server launched with `--root` there would. Without `--allow` and `MRW_MCP_ALLOW` a call that sends no `root` is answered as before. Both input schemas gain one property. Only a server with extra roots changes its handshake.
 
 ## Context
 
@@ -56,7 +56,9 @@ which keep taking one root per run.
    `$VAR` and `${VAR}` expanded from mrw's own environment at start. An entry whose variable is unset
    or empty, that is not absolute after expansion, or that is not a directory is dropped and named on
    stderr as `mrw mcp: not serving ENTRY: REASON`; each kept one is announced as
-   `mrw mcp: also serving DIR`. The server starts either way. Kept entries are cleaned and kept once.
+   `mrw mcp: also serving DIR`. The server starts either way. The expanded path must name a directory before cleaning.
+   If cleaning would select a different directory (for example through a symlink followed by `..`),
+   the server drops that entry too. It lists each cleaned path once.
    Only `$NAME` and `${NAME}` expand: an entry holding any other `$` (`$1`, `$$`, `$@`, an
    unclosed `${`) is dropped, since `os.Expand` would turn it into a directory nobody wrote. A flag
    value is one directory, commas included.
@@ -67,13 +69,14 @@ which keep taking one root per run.
 3. **A call runs wholly in its root**: path resolution, the ledger, pending acknowledgements, the write
    lock and the check are that root's, as for a server launched with `--root` there. A plan never
    spans two roots.
-4. **The surface says so where it has room.** The handshake is unchanged: it sat a few bytes under its
-   4096-byte bound (ADR-037), and the clause measured 2026-12-13 took it to 4166. The `root`
-   property's description says that only the launcher adds a root (`mrw mcp --allow DIR`,
-   `MRW_MCP_ALLOW`), and lists the roots this server was allowed.
+4. **The surface describes this launch.** The single-root handshake stays byte-identical. When the
+   launcher allows extra roots, the instructions replace the claim of one fixed checkout with a
+   reminder to send `root` on each call. Both fit the 4096-byte bound (ADR-037). Each tool's `root`
+   description lists the extra roots and says only the launcher adds them (`mrw mcp --allow DIR`
+   or `MRW_MCP_ALLOW`).
 
 What would make this fail: a call naming B whose read, ack or write lands in A, or a root the launcher
-did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (fifteen cases, three more on Windows, through
+did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (sixteen cases, three more on Windows, through
 `Serve`) and contract §389 (the built binary, with a real environment variable) each produce both.
 
 ## Alternatives Considered
@@ -102,7 +105,8 @@ None — internal to `internal/mcp` and the `mrw mcp` subcommand of `cmd/mrw`. T
 | environment | `MRW_MCP_ALLOW`, a path list | the launcher | `mcp.ResolveAllowed` |
 | `mrw_read`, `mrw_write` input schema | optional `root` (string or null), compared exactly as published; its description says to repeat it on every follow-up call | `internal/mcp/mcp.go`, `internal/mcp/allow219.go` | MCP hosts and models |
 | startup lines on stderr | `also serving DIR`, `not serving ENTRY: REASON` | `cmd/mrw/main.go` | the host log |
-| `root` property description | names `--allow DIR`, `MRW_MCP_ALLOW` and the allowed roots; the handshake is unchanged | `internal/mcp/allow219.go` | MCP hosts and models |
+| handshake | a server with extra roots tells callers to repeat `root` | `internal/mcp/instructions.go` | MCP hosts and models |
+| `root` property description | names `--allow DIR`, `MRW_MCP_ALLOW` and the allowed roots | `internal/mcp/allow219.go` | MCP hosts and models |
 
 No receipt key changes (ADR-111): a refusal is an ordinary tool error.
 

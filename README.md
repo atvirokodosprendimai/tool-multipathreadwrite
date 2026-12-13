@@ -584,7 +584,9 @@ repeatable, and `MRW_MCP_ALLOW`, a list split like `PATH`. Each entry must be a 
 from the server's own environment when it starts, so one registration fits machines whose directories
 differ, for example `--allow '$CLAUDE_CONFIG_DIR'`. An entry whose variable is unset or empty, that is
 not absolute, or that is not a directory is dropped and named on stderr, as is one holding any other `$`
-(`$1`, `$@`, an unclosed `${`); the server still starts. A `--allow` value is one directory, commas included. A call
+(`$1`, `$@`, an unclosed `${`). The server also drops an entry if cleaning it would select a different
+directory, as can happen with a symbolic link followed by `..`. The server still starts.
+A `--allow` value is one directory, commas included. A call
 names one of the served roots with the `root` argument of either tool, spelled exactly as the stderr line and
 the argument's description list it, and the whole call then runs in that root: its read, acks, ledger,
 write and check; send the same `root` again on every follow-up (a `next_read` page, an index's `after`, the call that sends its acks). Omitted or null, `root` is the server's own root; any other value is refused before anything is

@@ -603,11 +603,19 @@ func TestTheSurfaceNamesTheRootThePickChose(t *testing.T) {
 	if !strings.Contains(strings.ToLower(got), "one fixed checkout") {
 		t.Error("the launch root is still ONE fixed checkout; the handshake dropped it")
 	}
-	// ADR-219 amends pick A: the launcher may allow more roots, and a call
-	// names one of them. The handshake has no room left under its bound, so
-	// the root argument's own description says who widens the reach.
 	if strings.Contains(got, "roots/list") {
 		t.Error("the handshake mentions roots/list; neither pick takes that")
+	}
+
+	old := AllowedRoots
+	AllowedRoots = []string{t.TempDir()}
+	t.Cleanup(func() { AllowedRoots = old })
+	multi := instructionsText()
+	if strings.Contains(strings.ToLower(multi), "one fixed checkout") || !strings.Contains(multi, "root on each call") {
+		t.Errorf("the multi-root handshake must tell the caller how to select a root:\n%s", multi)
+	}
+	if len(multi) > maxInstructionsChars {
+		t.Errorf("multi-root handshake is %d bytes, over %d", len(multi), maxInstructionsChars)
 	}
 	for _, tl := range tools() {
 		schema, _ := tl.InputSchema.(map[string]any)
