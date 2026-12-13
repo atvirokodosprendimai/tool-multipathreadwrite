@@ -36,8 +36,8 @@ picks one of the served roots, the whole call then running in it.
 ## Ordered Steps
 
 1. [S1] Write `TestACallNamesAnAllowedRootAndUsesItsLedger` and watch it fail (TDD red).
-2. [S2] `ResolveAllowed`: entries from `--allow` then `MRW_MCP_ALLOW`, `os.Expand` against the lookup passed in; an entry with a variable that is unset or empty, not absolute (`rooted.IsRooted`), or not a directory is dropped with its reason.
-3. [S3] `root` on both tools: absent = the primary root; equal (after `filepath.Clean`) to the primary or an allowed root = that root; anything else refused before acks are promoted or anything is served, the refusal listing the served roots.
+2. [S2] `ResolveAllowed`: entries from `--allow` then `MRW_MCP_ALLOW`; only `$NAME` and `${NAME}` expand, through the lookup passed in, and an entry holding any other `$`, a variable that is unset or empty, a path that is not fully qualified (`filepath.IsAbs`), or not a directory is dropped with its reason.
+3. [S3] `root` on both tools (string or null): absent or null = the primary root; equal, exactly as published, to the primary or an allowed root = that root; anything else refused before acks are promoted or anything is served, the refusal listing the served roots. Its description tells a caller to send the same root on every follow-up call.
 4. [S4] `mrw mcp --allow` and the startup line: `serving <primary> (from <source>); also allows <a>, <b>; dropped <entry> (<reason>)`.
 5. [S5] Contract §389 and its routing row, then README; the handshake stays as it is (no room under 4096 bytes). [proof: acceptance]
 6. [S6] One mutant: `callToolCtx` ignores `root` and keeps the primary root. [proof: mutation]
@@ -48,13 +48,13 @@ picks one of the served roots, the whole call then running in it.
 out="$(mktemp)" \
   && go test -count=1 -v ./internal/mcp -run '^TestACallNamesAnAllowedRootAndUsesItsLedger$' > "$out" \
   && [ "$(grep -c '^--- PASS: ' "$out")" -eq 1 ] && ! grep -q -- '--- SKIP' "$out" \
-  && for c in served_in_allowed_root ack_licenses_write_there omitted_root_is_primary primary_root_named other_root_refused ack_does_not_cross_roots unset_var_dropped empty_var_dropped relative_dropped missing_dir_dropped positional_var_dropped special_var_dropped open_brace_dropped; do grep -q "^    --- PASS: TestACallNamesAnAllowedRootAndUsesItsLedger/$c " "$out" || exit 1; done \
+  && for c in served_in_allowed_root ack_licenses_only_its_root paging_keeps_its_root null_root_is_primary spelling_is_exact omitted_root_is_primary primary_root_named other_root_refused unset_var_dropped empty_var_dropped relative_dropped missing_dir_dropped positional_var_dropped special_var_dropped open_brace_dropped; do grep -q "^    --- PASS: TestACallNamesAnAllowedRootAndUsesItsLedger/$c " "$out" || exit 1; done \
   && grep -q '^# 389\. ' scripts/contract.sh && bash -n scripts/contract.sh \
   && go test -count=1 ./internal/mcp -run '^(TestTheSurfaceNamesTheRootThePickChose|TestTheRoutingClaimsOnlyRealExclusives|TestALegacyResultIsUnchangedByTheModernPath|TestAWriteCannotSpendAnotherRootsLedger)$' \
   && base="$(git merge-base HEAD origin/main)" && git diff --quiet "$base" -- internal/read internal/apply internal/plan internal/seen internal/check internal/state && [ -z "$(git status --porcelain --untracked-files=all -- internal/read internal/apply internal/plan internal/seen internal/check internal/state)" ]
 ```
 
-The new test passes with each of its eight cases, none skipped; §389 exists and the script parses;
+The new test passes with each of its fifteen cases (three more run on Windows), none skipped; §389 exists and the script parses;
 the ADR-019 tests this record retargets, the legacy golden and ADR-019's two-root isolation pass; the
 engine packages are unchanged, test files included. The two packages' whole suites and
 `./scripts/contract.sh` run beside the fence, not in it: `internal/mcp` holds a wall-clock timing
@@ -64,7 +64,7 @@ test (`TestAnExponentIsReducedExactlyAndInLinearTime`) that goes red under load 
 
 | Test name | File | Verifies | Covers | Steps |
 |-----------|------|----------|--------|-------|
-| `TestACallNamesAnAllowedRootAndUsesItsLedger` | `internal/mcp/allow219_test.go` | eight cases: a read and a write in an allowed root, the omitted root, a refused root, no ack across roots, three dropped entries | none | S1, S2, S3, S4 |
+| `TestACallNamesAnAllowedRootAndUsesItsLedger` | `internal/mcp/allow219_test.go` | fifteen cases: a read in an allowed root, an ack refused in A and accepted in B in one case, paging that keeps its root, a null root, exact spelling, the omitted and the named primary root, refused roots, seven dropped entries; on Windows three rooted but unqualified entries dropped | none | S1, S2, S3, S4 |
 
 ## Reachability
 

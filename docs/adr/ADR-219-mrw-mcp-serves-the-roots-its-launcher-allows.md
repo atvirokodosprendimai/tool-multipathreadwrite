@@ -20,7 +20,7 @@ machine. Measured 2026-12-13 on one Linux machine, Claude Code 2.1.346, by readi
 `/proc/<pid>/environ` of the five running `mrw mcp` processes: each held `CLAUDE_PROJECT_DIR` and
 `CLAUDE_CONFIG_DIR`, none held a variable naming the session's scratch directory. So a second
 registration with a literal `--root` does not travel between machines, and a plan addressing
-`/abs/path` on the one root writes `<root>/abs/path`.
+`/abs/path` on the one root is refused (ADR-215), so the directory cannot be reached at all.
 
 **The class.** Every site that decides which tree a call is answered in, found with
 `git grep -n -E 'ResolveRoot\(|CheckRoot\(|func Serve\(|callToolCtx\(|callRoot\(' -- internal/mcp cmd/mrw ':(exclude)*_test.go'`
@@ -44,8 +44,10 @@ which keep taking one root per run.
 - **The write lock (ADR-075):** per checkout. **Reused**: a call in B takes B's lock.
 - **ADR-093's undeclared-argument refusal:** **reused**. `root` is declared in both schemas, so an
   older server refuses it by name rather than ignoring it.
-- **`rooted.IsRooted`:** the absoluteness test this repository uses instead of `filepath.IsAbs`.
-  **Reused** for each expanded entry.
+- **`rooted.IsRooted` and `filepath.IsAbs`:** `IsRooted` stays the test for refusing a rooted plan
+  path. It is **not** reused here: on Windows it accepts `C:dir`, `\dir` and `/dir`, which name a
+  place relative to the current drive or its working directory. An allowed root must be fully
+  qualified, which is what `filepath.IsAbs` answers (found by the review of PR #835).
 
 ## Decision
 
@@ -71,7 +73,7 @@ which keep taking one root per run.
    `MRW_MCP_ALLOW`), and lists the roots this server was allowed.
 
 What would make this fail: a call naming B whose read, ack or write lands in A, or a root the launcher
-did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (thirteen cases, through
+did not allow being served. `TestACallNamesAnAllowedRootAndUsesItsLedger` (fifteen cases, three more on Windows, through
 `Serve`) and contract §389 (the built binary, with a real environment variable) each produce both.
 
 ## Alternatives Considered
@@ -98,7 +100,7 @@ None — internal to `internal/mcp` and the `mrw mcp` subcommand of `cmd/mrw`. T
 |---------|--------|----------|-------------|
 | `mrw mcp` flag | `--allow DIR`, repeatable | `cmd/mrw/main.go` | a host registration |
 | environment | `MRW_MCP_ALLOW`, a path list | the launcher | `mcp.ResolveAllowed` |
-| `mrw_read`, `mrw_write` input schema | optional `root` (string) | `internal/mcp/mcp.go` | MCP hosts and models |
+| `mrw_read`, `mrw_write` input schema | optional `root` (string or null), compared exactly as published; its description says to repeat it on every follow-up call | `internal/mcp/mcp.go`, `internal/mcp/allow219.go` | MCP hosts and models |
 | startup lines on stderr | `also serving DIR`, `not serving ENTRY: REASON` | `cmd/mrw/main.go` | the host log |
 | `root` property description | names `--allow DIR`, `MRW_MCP_ALLOW` and the allowed roots; the handshake is unchanged | `internal/mcp/allow219.go` | MCP hosts and models |
 

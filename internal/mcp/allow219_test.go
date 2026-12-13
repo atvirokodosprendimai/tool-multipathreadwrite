@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -51,7 +54,6 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var acksB []any
 
 	t.Run("served_in_allowed_root", func(t *testing.T) {
 		text := served0(t, call(t, rootA, "mrw_read", map[string]any{"specs": []any{"f.txt"}, "root": rootB}))
@@ -59,9 +61,11 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 			t.Fatalf("a read naming root B did not serve B's file:\n%s", text)
 		}
 	})
-	t.Run("ack_does_not_cross_roots", func(t *testing.T) {
+	// One self-contained case: B's ack is refused in A for the same bytes, and
+	// the same ack then licenses the write in B.
+	t.Run("ack_licenses_only_its_root", func(t *testing.T) {
 		text := served0(t, call(t, rootA, "mrw_read", map[string]any{"specs": []any{"same.txt"}, "root": rootB}))
-		acksB = checkpointsIn(text)
+		acksB := checkpointsIn(text)
 		if len(acksB) == 0 {
 			t.Fatalf("the read of B carried no checkpoints:\n%s", text)
 		}
@@ -72,9 +76,7 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 		if got := fileOf(rootA, "same.txt"); got != "s1\ns2\ns3\n" {
 			t.Fatalf("A changed: %q", got)
 		}
-	})
-	t.Run("ack_licenses_write_there", func(t *testing.T) {
-		res := structured(t, call(t, rootA, "mrw_write", map[string]any{"plan": "@@ same.txt 2 replace\nB2\n", "ack": acksB, "root": rootB}))
+		res = structured(t, call(t, rootA, "mrw_write", map[string]any{"plan": "@@ same.txt 2 replace\nB2\n", "ack": acksB, "root": rootB}))
 		if n, _ := res["failed"].(float64); n != 0 {
 			t.Fatalf("B's ack did not license a write in B: %v", res["hunks"])
 		}
@@ -83,6 +85,65 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 		}
 		if got := fileOf(rootA, "same.txt"); got != "s1\ns2\ns3\n" {
 			t.Fatalf("A changed: %q", got)
+		}
+	})
+	// A page's next_read names a path, not a root: followed with the same root
+	// every page is B's file, and its header carries B's sha.
+	t.Run("paging_keeps_its_root", func(t *testing.T) {
+		const lines = 12000
+		var a, b strings.Builder
+		for i := 1; i <= lines; i++ {
+			fmt.Fprintf(&a, "A line %d padding padding padding padding padding\n", i)
+			fmt.Fprintf(&b, "B line %d padding padding padding padding padding\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(rootA, "mp.txt"), []byte(a.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rootB, "mp.txt"), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		shaB := fmt.Sprintf("sha %x", sha256.Sum256([]byte(b.String())))[:12]
+		var got []string
+		spec := "mp.txt"
+		for page := 0; ; page++ {
+			if page > 40 {
+				t.Fatalf("still paging after %d pages", page)
+			}
+			res := call(t, rootA, "mrw_read", map[string]any{"specs": []any{spec}, "root": rootB})
+			body := served0(t, res)
+			if !strings.Contains(body, shaB) {
+				t.Fatalf("page %d is not B's file (want %q in its header):\n%.300s", page, shaB, body)
+			}
+			got = append(got, numberedLines(t, body)...)
+			next := nextOf(t, res)
+			if next == "" {
+				break
+			}
+			spec = next
+		}
+		if len(got) != lines {
+			t.Fatalf("reassembled %d lines, want %d", len(got), lines)
+		}
+		for i, l := range got {
+			if want := fmt.Sprintf("B line %d padding padding padding padding padding", i+1); l != want {
+				t.Fatalf("line %d is %q, want %q", i+1, l, want)
+			}
+		}
+	})
+	t.Run("null_root_is_primary", func(t *testing.T) {
+		text := served0(t, call(t, rootA, "mrw_read", map[string]any{"specs": []any{"f.txt"}, "root": nil}))
+		if !strings.Contains(text, "| a2") {
+			t.Fatalf("a read with root null did not serve the primary root:\n%s", text)
+		}
+	})
+	// The served roots are compared as spelled: a spelling that only cleans to
+	// one of them is refused, never resolved.
+	t.Run("spelling_is_exact", func(t *testing.T) {
+		for _, root := range []string{filepath.Join(rootC, "missing") + string(filepath.Separator) + ".." + string(filepath.Separator) + filepath.Base(rootB), rootB + string(filepath.Separator)} {
+			res := call(t, rootA, "mrw_read", map[string]any{"specs": []any{"f.txt"}, "root": root})
+			if res["isError"] != true {
+				t.Fatalf("root %q, a spelling that is not listed, was served: %v", root, res)
+			}
 		}
 	})
 	t.Run("omitted_root_is_primary", func(t *testing.T) {
@@ -127,7 +188,7 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 		}
 		return "", false
 	}
-	for _, tc := range []struct{ name, entry, reason string }{
+	cases := []struct{ name, entry, reason string }{
 		{"unset_var_dropped", "$NOT_SET/x", "NOT_SET"},
 		{"empty_var_dropped", "${EMPTY}/x", "EMPTY"},
 		{"relative_dropped", "relative/dir", "absolute"},
@@ -136,7 +197,16 @@ func TestACallNamesAnAllowedRootAndUsesItsLedger(t *testing.T) {
 		{"positional_var_dropped", "$B/$1", "$NAME"},
 		{"special_var_dropped", "$B/$@", "$NAME"},
 		{"open_brace_dropped", "${B", "$NAME"},
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		// Rooted but not fully qualified: each depends on the current drive or
+		// its working directory, so none is a directory the launcher named.
+		cases = append(cases,
+			struct{ name, entry, reason string }{"drive_relative_dropped", `C:dir`, "absolute"},
+			struct{ name, entry, reason string }{"rooted_backslash_dropped", `\dir`, "absolute"},
+			struct{ name, entry, reason string }{"rooted_slash_dropped", `/dir`, "absolute"})
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, dropped := ResolveAllowed([]string{tc.entry, rootB}, lookup)
 			if len(got) != 1 || got[0] != rootB {

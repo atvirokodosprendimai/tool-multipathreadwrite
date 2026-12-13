@@ -614,7 +614,7 @@ func TestTheSurfaceNamesTheRootThePickChose(t *testing.T) {
 		props, _ := schema["properties"].(map[string]any)
 		p, _ := props["root"].(map[string]any)
 		d, _ := p["description"].(string)
-		if !strings.Contains(d, "Omitted: the server's own root") || !strings.Contains(d, "mrw mcp --allow DIR") {
+		if !strings.Contains(d, "Omitted or null: the server's own root") || !strings.Contains(d, "mrw mcp --allow DIR") || !strings.Contains(d, "Send the same root again on every follow-up") {
 			t.Errorf("%s does not declare root as a choice among the roots the launcher allows: %v", tl.Name, props["root"])
 		}
 	}

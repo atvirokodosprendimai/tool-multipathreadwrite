@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-
-	"github.com/atvirokodosprendimai/tool-multipathreadwrite/internal/rooted"
 )
 
 // AllowedRoots are the directories the launcher allowed beside the primary
@@ -60,7 +58,11 @@ func ResolveAllowed(entries []string, lookup func(string) (string, bool)) ([]str
 			dropped = append(dropped, Drop{entry, "unset or empty: " + strings.Join(unset, ", ")})
 			continue
 		}
-		if !rooted.IsRooted(p) {
+		// filepath.IsAbs, not rooted.IsRooted: on Windows IsRooted accepts
+		// C:dir, \dir and /dir, which name a place relative to the current
+		// drive or its working directory; an allowed root must be fully
+		// qualified (a drive letter and a separator, or a UNC share).
+		if !filepath.IsAbs(p) {
 			dropped = append(dropped, Drop{entry, fmt.Sprintf("not an absolute path: %s", p)})
 			continue
 		}
@@ -90,8 +92,10 @@ func servedRoots(primary string) []string {
 }
 
 // callRoot is the root a call runs in (ADR-219): the primary root when the
-// arguments carry no `root`, else the served root it names. Any other value is
-// a refusal, decided before anything is served, acknowledged or written.
+// arguments carry no `root` (or a null one), else the served root it names,
+// compared exactly as published: a spelling that only cleans to a served root
+// is not one. Any other value is a refusal, decided before anything is served,
+// acknowledged or written.
 func callRoot(primary string, args json.RawMessage) (string, string) {
 	var a struct {
 		Root *json.RawMessage `json:"root"`
@@ -102,12 +106,11 @@ func callRoot(primary string, args json.RawMessage) (string, string) {
 	served := servedRoots(primary)
 	var name string
 	if err := json.Unmarshal(*a.Root, &name); err == nil && name != "" {
-		clean := filepath.Clean(name)
-		if clean == served[0] {
+		if name == served[0] {
 			return primary, ""
 		}
 		for _, r := range served[1:] {
-			if clean == r {
+			if name == r {
 				return r, ""
 			}
 		}
@@ -121,8 +124,9 @@ func callRoot(primary string, args json.RawMessage) (string, string) {
 // rootDescription is the `root` argument's description, naming what this
 // server serves so a caller can copy a root rather than guess one.
 func rootDescription() string {
-	d := "The root this call runs in, spelled exactly as listed. Omitted: the server's own root. " +
+	d := "The root this call runs in, spelled exactly as listed. Omitted or null: the server's own root. " +
 		"The read, the acks, the ledger, the write and its check are all this root's; a plan never spans two roots. " +
+		"Send the same root again on every follow-up: a next_read page, an index's after, and the call that sends its acks. " +
 		"Only the launcher adds a root, with mrw mcp --allow DIR or MRW_MCP_ALLOW."
 	if len(AllowedRoots) == 0 {
 		return d + " This server was launched with no other root, so only its own is served."
