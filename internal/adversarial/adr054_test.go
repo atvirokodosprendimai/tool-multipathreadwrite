@@ -43,16 +43,11 @@ var (
 func mrwBinary(t *testing.T) string {
 	t.Helper()
 	binOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "mrw-adv-")
-		if err != nil {
-			binErr = err
-			return
-		}
 		name := "mrw"
 		if runtime.GOOS == "windows" {
 			name += ".exe"
 		}
-		binPath = filepath.Join(dir, name)
+		binPath = filepath.Join(binaryDir, name)
 		out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/mrw").CombinedOutput()
 		if err != nil {
 			binErr = fmt.Errorf("building mrw: %v\n%s", err, out)
