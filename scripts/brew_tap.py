@@ -71,6 +71,11 @@ def require_latest(tag):
         raise ValueError("refusing to replace the tap with an older release")
 
 
+def release_license(tag):
+    # Manual repairs run on the default branch, even for the last MIT release.
+    return "MIT" if tuple(map(int, tag[1:].split("."))) < (1, 100, 0) else "Apache-2.0"
+
+
 def validate_formula(formula, manifest, tag):
     text = formula.decode("utf-8")
     if re.findall(r'^\s*version "([^"]+)"$', text, re.M) != [tag[1:]]:
@@ -88,6 +93,7 @@ def validate_formula(formula, manifest, tag):
 
     # Track the renderer's supported Ruby blocks, including closing ends.
     pairs = {}
+    licences = []
     blocks = []
     lines = text.splitlines()
     for index, line in enumerate(lines):
@@ -98,6 +104,10 @@ def validate_formula(formula, manifest, tag):
             if blocks:
                 raise ValueError("nested formula class")
             blocks.append("class")
+        elif re.match(r"license\b", stripped):
+            if blocks != ["class"]:
+                raise ValueError("licence is outside the formula class scope")
+            licences.append(stripped)
         elif os_match:
             if blocks != ["class"]:
                 raise ValueError("OS block is outside the formula class")
@@ -124,6 +134,8 @@ def validate_formula(formula, manifest, tag):
         if target not in TARGETS or target in pairs or not sha or url[1] != expected_url or sha[1] != sums[name]:
             raise ValueError("formula URL/checksum differs from its release target")
         pairs[target] = sha[1]
+    if licences != [f'license "{release_license(tag)}"']:
+        raise ValueError("formula licence differs from the release")
     if blocks or set(pairs) != set(TARGETS):
         raise ValueError("formula does not serve all four release targets in closed blocks")
 
@@ -145,9 +157,17 @@ def publish(*, run_id=None, tag=None):
              "SHA256SUMS.txt", "--output", str(manifest)])
         render_env = {key: value for key, value in os.environ.items()
                       if key not in {"PUSH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}}
-        formula = run(["deno", "run", "--allow-net", str(generator), REPO, tag, "mrw",
-                       "Multi-path read and write: batch reads and batched, all-or-nothing edits"],
-                      env=render_env)
+        # The pinned CLI always defaults to MIT. Its module accepts a licence.
+        entry = root / "render.ts"
+        entry.write_text(
+            'import { parseChecksums, renderFormula } from "./gen-brew-formula.ts";\n'
+            'const [repo, tag, binary, description, license] = Deno.args;\n'
+            'const checksums = await parseChecksums(repo, tag);\n'
+            'console.log(renderFormula({ repo, tag, binary, description, license, checksums }));\n',
+            encoding="utf-8")
+        formula = run(["deno", "run", "--allow-net", str(entry), REPO, tag, "mrw",
+                       "Multi-path read and write: batch reads and batched, all-or-nothing edits",
+                       release_license(tag)], env=render_env)
         validate_formula(formula, manifest.read_bytes(), tag)
         tap = root / "tap"
         run(["git", "clone", "--depth", "1", "--branch", branch,

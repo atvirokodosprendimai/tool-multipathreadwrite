@@ -811,3 +811,9 @@ binary overhead separately; [scripted shape measurements](docs/measure.md) count
 <a id="evidence-for-anyone-who-wants-to-check"></a>
 
 Follow the [benchmark overview](docs/bench/overview.md) for the detailed sections previously on this page.
+
+## Licence
+
+mrw is distributed under the [Apache License, Version 2.0](LICENSE).
+[NOTICE](NOTICE) preserves the original MIT terms for earlier material.
+[Third-party notices](THIRD_PARTY_NOTICES) cover the Go code bundled in the binary.

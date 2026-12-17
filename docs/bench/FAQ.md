@@ -3,7 +3,7 @@
 The questions a careful reader asks about "Claude Code with mrw costs less and finishes sooner", with the answer and where to check it. Numbers are Stage 5's (ADR-162, 2026-10-17 to 2026-10-21) unless a stage is named. The README's top carries the tables; this page is for the reader who wants to shoot at them.
 
 **What is mrw, in one sentence?**
-A Go CLI (and MCP server) that reads many ranges across many files and applies many edits across them in one call, returns a verdict for every edit, and refuses to edit a line it has not served you. MIT, one binary, no network call except `mrw version --check-latest`.
+A Go CLI (and MCP server) that reads many ranges across many files and applies many edits across them in one call, returns a verdict for every edit, and refuses to edit a line it has not served you. It ships as one binary, with no network call except `mrw version --check-latest`. The measured v1.68.0 used MIT. The current source uses [Apache-2.0](../../LICENSE).
 
 **What exactly was compared?**
 A is Claude Code 2.1.302 with its own file tools: Bash, Read, Edit, Write, Glob, Grep. B is the same CLI with Bash and Glob, mrw v1.68.0 on PATH, and `mrw instructions` appended to the system prompt. Both arms also had Skill, as Stage 5's profile gives every configuration. Same task prompt, same model, same budget (1,200 s), same machine, one attempt per task per arm. So the comparison is "Claude Code's file tools" against "mrw as the file tool". `Configs` in `internal/bench/runner.go`, the profile in `internal/bench/profile.go`; the prompt's SHA-256 in every block's `run.json`.

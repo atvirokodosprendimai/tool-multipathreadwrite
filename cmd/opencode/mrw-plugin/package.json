@@ -1,6 +1,7 @@
 {
   "name": "mrw-opencode-plugin",
   "version": "1.0.0",
+  "license": "Apache-2.0",
   "description": "opencode plugin that exposes mrw CLI commands as tools",
   "type": "module",
   "main": "dist/index.js",

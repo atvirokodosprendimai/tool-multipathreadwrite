@@ -103,5 +103,6 @@ never a later squash or docs commit. Bump it only when a new tag is cut.
 
 ## Licence
 
-MIT — see `LICENSE`. By contributing you agree your contribution is licensed
-under the same terms.
+By submitting a new contribution for inclusion in mrw, you agree to license it
+under the [Apache License, Version 2.0](LICENSE). Earlier contributions made
+under MIT retain their [original notice](NOTICE).
