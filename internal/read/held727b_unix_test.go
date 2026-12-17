@@ -63,12 +63,12 @@ func TestAWalkedFileUnderADirectorySwappedForALinkOutIsNotMatched(t *testing.T) 
 		root, outside := tree727(t, "nothing here\n", "needle\n")
 		swap := swapForLink727(t, root, outside)
 		prev := scanRead
-		scanRead = func(r *rooted.Reader, path string, budget int64) ([]byte, error) {
+		scanRead = func(r *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
 			swap()
 			if whole {
 				budget = 0
 			}
-			return prev(r, path, budget)
+			return prev(r, path, budget, scratch)
 		}
 		specs, _, err := Walk(root, nil, WalkOptions{Pattern: regexp.MustCompile("needle")})
 		scanRead = prev

@@ -13,8 +13,6 @@ package read
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -87,11 +85,11 @@ var afterProbeResolveFn = func() {}
 // descriptor rather than the caller's earlier stat, so a path swapped in between
 // is judged as it is.
 func readCappedIn(root, full string) ([]byte, error) {
-	return readCappedInto(root, full, nil)
+	return readCappedInto(nil, root, full, nil)
 }
 
-func readCappedInto(root, full string, scratch []byte) ([]byte, error) {
-	f, fi, err := rooted.OpenRead(root, full)
+func readCappedInto(batch *rooted.ReadBatch, root, full string, scratch []byte) ([]byte, error) {
+	f, fi, err := batch.Open(root, full)
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +139,15 @@ func readSized(f io.Reader, size, limit int64, scratch []byte) ([]byte, error) {
 	b := bytes.NewBuffer(scratch[:0])
 	_, err := b.ReadFrom(r)
 	return b.Bytes(), err
+}
+
+// A caller that has finished with the bytes can keep its largest
+// buffer within the small-file budget, even after a shorter read.
+func reuseBuffer(scratch, b []byte) []byte {
+	if cap(b) > cap(scratch) && cap(b) <= bigFile+bytes.MinRead {
+		return b[:0]
+	}
+	return scratch
 }
 
 // Sentinels for an address end that is not a plain line number. They are
@@ -894,8 +901,15 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		reportOn(path, "!! no match for %s\n", OneLine(expr))
 		problems++
 	}
+	// An open directory handle on Windows can prevent a rename.
+	var batch *rooted.ReadBatch
+	if len(specs) > 1 && runtime.GOOS != "windows" {
+		batch = new(rooted.ReadBatch)
+		defer batch.Close()
+	}
 	var scratch []byte
-	for _, sp := range specs {
+	var prev preparedText
+	for i, sp := range specs {
 		if opt.Stop != nil && opt.Stop() {
 			break
 		}
@@ -917,7 +931,8 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			b = sp.Data // ADR-161: standard input, one unnamed file
 		} else {
 			var englishUnreadable, ok bool
-			if b, englishUnreadable, ok = load(report, root, &sp, scratch); !ok {
+			if b, englishUnreadable, ok = load(report, root, &sp, scratch, batch); !ok {
+				prev = preparedText{}
 				if englishUnreadable {
 					englishUnreadables++
 				}
@@ -926,18 +941,18 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 			}
 			// A page retains its bytes. Other reads finish with this file
 			// before the next load, so they can share one bounded buffer.
-			if opt.Page == nil && cap(b) > cap(scratch) && cap(b) <= bigFile+bytes.MinRead {
-				scratch = b
+			if opt.Page == nil {
+				scratch = reuseBuffer(scratch, b)
 			}
 		}
 		// ADR-073: a file mrw cannot split into lines (a UTF-16 or UTF-32 BOM,
 		// a NUL early on) is served as the bytes it is, with one note saying so:
 		// the read did its job, and a write to it is refused.
 		foreign := lines.Unsplittable(b)
-		// #822: a plain --stat prints a header and licenses nothing, so it counts
-		// the lines rather than building them. A guard (--if-changed, --if-served),
-		// a match budget, a count and an outline still need the lines themselves.
-		headerOnly := opt.Stat && !guarded && !servedAsked && !opt.Count && !opt.Outline && opt.MaxMatches == nil
+		// A plain --stat or --count needs the line count and SHA (#822).
+		// Count matches the bytes directly. Guards, match budgets, outlines
+		// and retained pages can still need random access to the lines.
+		headerOnly := (opt.Stat || opt.Count) && !guarded && !servedAsked && !opt.Outline && opt.MaxMatches == nil && opt.Page == nil
 		var lines []string
 		var eol, sha string
 		var final bool
@@ -945,7 +960,10 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		if p := sp.page; p != nil {
 			lines, nlines, sha = p.lines, p.Len(), p.sha
 		} else {
-			lines, eol, final, nlines, sha = prepareRead(b, headerOnly)
+			lines, eol, final, nlines, sha = prev.prepare(b, headerOnly)
+		}
+		if len(b) > bigFile || i+1 == len(specs) || specs[i+1].Path != specs[i].Path {
+			prev = preparedText{}
 		}
 		fileLines[filepath.Clean(sp.Path)] = nlines
 		// ADR-169: the caller holds this file's sha, so the spec is answered in
@@ -1038,7 +1056,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 		// review of #406), rather than a count of 0 at exit 0.
 		countMissed := ""
 		if opt.Count {
-			n := matchingLines(sp.Ranges, lines)
+			n := matchingLines(sp.Ranges, b)
 			header += fmt.Sprintf("  %d matching line(s)", n)
 			countedLines += n
 			countedFiles++
@@ -1448,7 +1466,7 @@ func Run(w io.Writer, root string, specs []Spec, opt Options) (observed map[stri
 // not; englishUnreadable says the failure was a path that reads as an English
 // word (hintSplitRegexAddress). It may rewrite sp.Path, an absolute path inside
 // the root becoming relative to it.
-func load(w io.Writer, root string, sp *Spec, scratch []byte) (b []byte, englishUnreadable, ok bool) {
+func load(w io.Writer, root string, sp *Spec, scratch []byte, batch *rooted.ReadBatch) (b []byte, englishUnreadable, ok bool) {
 	// An ABSOLUTE path is honoured on this surface, not joined onto the
 	// root. A plan is a document whose paths are relative by design, and
 	// apply refuses an absolute one by name — but a command-line argument
@@ -1525,7 +1543,7 @@ func load(w io.Writer, root string, sp *Spec, scratch []byte) (b []byte, english
 	// could name another: #727). A directory it could open is errIsDirectory.
 	// ADR-104: a file is read whole to serve any range of it, so readCapped
 	// refuses one over the cap by its size, and bounds the read itself.
-	b, err = readCappedInto(root, full, scratch)
+	b, err = readCappedInto(batch, root, full, scratch)
 	if errors.Is(err, regular.ErrNotRegular) {
 		fmt.Fprintf(w, "==> %s  UNREADABLE  %s\n", ShownPath(sp.Path), lines.NotRegular)
 		return nil, false, false
@@ -1684,11 +1702,11 @@ func sameShape(a, b []string) bool {
 
 // matchingLines counts the lines a spec's single-pattern ranges match, each
 // line once however many of them match it (ADR-153). A --grep spec carries one.
-func matchingLines(ranges []Range, lines []string) int {
+func matchingLines(ranges []Range, b []byte) int {
 	n := 0
-	for _, l := range lines {
+	for l := range lines.SplitSeq(b) {
 		for _, r := range ranges {
-			if r.Re != nil && r.ReEnd == nil && r.Re.MatchString(l) {
+			if r.Re != nil && r.ReEnd == nil && r.Re.Match(l) {
 				n++
 				break
 			}
@@ -1933,24 +1951,24 @@ func spanSize(ls []string, eol string, final bool, spans []span, maxLines *int) 
 	return n, size
 }
 
-// prepareRead gives a header-only read the line count and sha alone (#822), and
-// every other read the lines split gives, with their count.
-func prepareRead(b []byte, headerOnly bool) (ls []string, eol string, final bool, n int, sha string) {
+// preparedText borrows nothing from the reusable read buffer. Consecutive
+// specs for one path can share a split and the raw SHA only after a fresh
+// read returns byte-for-byte identical content.
+type preparedText struct {
+	raw, sha, eol string
+	ls            []string
+	final         bool
+}
+
+func (p *preparedText) prepare(b []byte, headerOnly bool) (ls []string, eol string, final bool, n int, sha string) {
 	if headerOnly {
 		return nil, "", false, lines.Count(b), seen.SHA(b)
 	}
-	ls, eol, final, sha = split(b)
-	return ls, eol, final, len(ls), sha
-}
-
-// split numbers b's lines as the write engine does (ADR-065, lines.Split) and
-// hashes the RAW bytes: the ledger's sha must agree with seen.SHA, and a hash of
-// rejoined lines would make every CRLF file read as changed behind mrw's back.
-func split(b []byte) (ls []string, eol string, final bool, sha string) {
-	sum := sha256.Sum256(b)
-	sha = hex.EncodeToString(sum[:])
-	ls, eol, final = lines.Split(string(b))
-	return ls, eol, final, sha
+	if p.sha == "" || p.raw != string(b) {
+		*p = preparedText{raw: string(b), sha: seen.SHA(b)}
+		p.ls, p.eol, p.final = lines.Split(p.raw)
+	}
+	return p.ls, p.eol, p.final, len(p.ls), p.sha
 }
 
 // NamedFiles names up to five files and counts the rest (ADR-148, ADR-179).

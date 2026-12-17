@@ -8,6 +8,7 @@ package lines
 import (
 	"bytes"
 	"fmt"
+	"iter"
 	"strings"
 )
 
@@ -22,12 +23,24 @@ func Split(s string) (ls []string, eol string, final bool) {
 	if s == "" {
 		return nil, "\n", false
 	}
-	eol = eolOf(s)
+	eol = eolOf(s, strings.IndexByte)
 	final = strings.HasSuffix(s, eol)
 	if final {
 		s = s[:len(s)-len(eol)]
 	}
 	return strings.Split(s, eol), eol, final
+}
+
+// SplitSeq yields the same lines as Split, borrowing the bytes of b.
+// A search can stop at its first hit without copying or indexing the file.
+func SplitSeq(b []byte) iter.Seq[[]byte] {
+	return func(yield func([]byte) bool) {
+		if len(b) == 0 {
+			return
+		}
+		sep := []byte(eolOf(b, bytes.IndexByte))
+		bytes.SplitSeq(bytes.TrimSuffix(b, sep), sep)(yield)
+	}
 }
 
 // Count returns the number of lines Split gives for b without building them
@@ -51,19 +64,24 @@ func Count(b []byte) int {
 	return n
 }
 
-func eolOf(s string) string {
-	if !strings.Contains(s, "\n") {
-		if strings.Contains(s, "\r") {
+// Use the native byte search on either input without copying it. A single
+// bare LF settles the question, even when earlier lines ended in CRLF.
+func eolOf[T string | []byte](s T, indexByte func(T, byte) int) string {
+	i := indexByte(s, '\n')
+	if i < 0 {
+		if indexByte(s, '\r') >= 0 {
 			return "\r"
 		}
 		return "\n"
 	}
-	// CRLF only when EVERY newline is one: a mixed file is left alone.
-	if strings.Contains(s, "\r\n") &&
-		strings.Count(s, "\r\n") == strings.Count(s, "\n") {
-		return "\r\n"
+	for i >= 0 {
+		if i == 0 || s[i-1] != '\r' {
+			return "\n"
+		}
+		s = s[i+1:]
+		i = indexByte(s, '\n')
 	}
-	return "\n"
+	return "\r\n"
 }
 
 // NotRegular is why mrw does not open a pipe, a socket or a device to split it

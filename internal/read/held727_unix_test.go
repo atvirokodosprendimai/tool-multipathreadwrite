@@ -89,3 +89,51 @@ func TestReadingADanglingAbsoluteLinkInsideTheRootDoesNotSayItEscapes(t *testing
 		t.Errorf("a dangling link inside the root:\n%s", out.String())
 	}
 }
+
+// The second spec must follow the root's current name even if the old
+// directory still contains a readable file with exactly the requested name.
+func TestBatchRechecksTheRootAfterResolve(t *testing.T) {
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string]string{"root": "old", "new": "fresh"} {
+		dir := filepath.Join(parent, name)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "f"), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := filepath.Join(parent, "root")
+	prev := afterResolveFn
+	t.Cleanup(func() { afterResolveFn = prev })
+	calls := 0
+	afterResolveFn = func() {
+		calls++
+		switch calls {
+		case 2:
+			if err := os.Rename(root, filepath.Join(parent, "away")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(parent, "new"), root); err != nil {
+				t.Fatal(err)
+			}
+		case 3:
+			// Same directory, now reached through a different real path.
+			moved := filepath.Join(parent, "moved")
+			if err := os.Rename(root, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, root); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var out bytes.Buffer
+	_, problems := Run(&out, root, []Spec{{Path: "f"}, {Path: "f"}, {Path: "f"}}, Options{Numbers: true})
+	if calls != 3 || problems != 0 || strings.Count(out.String(), "1| old") != 1 || strings.Count(out.String(), "1| fresh") != 2 {
+		t.Fatalf("%d resolves, %d problems:\n%s", calls, problems, out.String())
+	}
+}

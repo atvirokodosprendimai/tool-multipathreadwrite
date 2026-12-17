@@ -458,7 +458,8 @@ func resolvedBase(base string) (string, os.FileInfo) {
 	// leaves the old directory in place, and checking the old real path alone
 	// served the new base (the review of #330).
 	if stateBase.fi != nil && stateBase.base == base {
-		if fi, err := os.Stat(stateBase.real); err == nil && os.SameFile(fi, stateBase.fi) && sameAs(base, fi) {
+		// When both spellings coincide, the first Stat checked both.
+		if fi, err := os.Stat(stateBase.real); err == nil && os.SameFile(fi, stateBase.fi) && (base == stateBase.real || sameAs(base, fi)) {
 			return stateBase.real, fi
 		}
 	}

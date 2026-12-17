@@ -147,7 +147,7 @@ func TestAWalkedFileSwappedIntoMrwsStateIsRefused(t *testing.T) {
 	}
 	var done bool
 	prev := scanRead
-	scanRead = func(rd *rooted.Reader, path string, budget int64) ([]byte, error) {
+	scanRead = func(rd *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
 		if !done && filepath.Base(path) == "f.txt" && filepath.Base(filepath.Dir(path)) == "d" {
 			done = true
 			if err := os.Rename(filepath.Join(root, "d"), filepath.Join(root, "d.old")); err != nil {
@@ -157,7 +157,7 @@ func TestAWalkedFileSwappedIntoMrwsStateIsRefused(t *testing.T) {
 				t.Error(err)
 			}
 		}
-		return prev(rd, path, budget)
+		return prev(rd, path, budget, scratch)
 	}
 	t.Cleanup(func() { scanRead = prev })
 	specs, _, err := Walk(root, nil, WalkOptions{Pattern: regexp.MustCompile("needle")})
