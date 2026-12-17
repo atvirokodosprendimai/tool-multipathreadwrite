@@ -20,14 +20,14 @@ SUMS = {f"mrw_{target}.tar.gz": str(i) * 64
         for i, target in enumerate(brew.TARGETS, 1)}
 
 
-def formula():
-    lines = ['class Mrw < Formula', '  version "1.77.1"']
+def formula(tag=TAG, licence="MIT"):
+    lines = ['class Mrw < Formula', f'  version "{tag[1:]}"', f'  license "{licence}"']
     for system, os_name in (("macos", "darwin"), ("linux", "linux")):
         lines.append(f"  on_{system} do")
         for cpu, arch in (("intel", "amd64"), ("arm", "arm64")):
             name = f"mrw_{os_name}_{arch}.tar.gz"
             lines += [f"    if Hardware::CPU.{cpu}?",
-                      f'      url "https://github.com/{brew.REPO}/releases/download/{TAG}/{name}"',
+                      f'      url "https://github.com/{brew.REPO}/releases/download/{tag}/{name}"',
                       f'      sha256 "{SUMS[name]}"', "    end"]
         lines.append("  end")
     return ("\n".join(lines) + "\nend\n").encode()
@@ -129,6 +129,23 @@ class BrewTapTests(unittest.TestCase):
         self.assertEqual(self.head(), first)
         self.assertEqual(sum("push" in call for call in self.calls), 1)
         self.assertNotIn("fixture-secret", json.dumps(self.calls))
+
+    def test_formula_tracks_distribution_licence(self):
+        for tag, licence in (("v1.99.0", "MIT"), ("v1.100.0", "Apache-2.0"), ("v2.0.0", "Apache-2.0")):
+            with self.subTest(tag=tag):
+                self.ci["head_branch"] = self.release["tag_name"] = self.latest["tag_name"] = tag
+                good = formula(tag, licence)
+                line = f'  license "{licence}"\n'.encode()
+                before = self.head()
+                for bad in (b"", line * 2, b'  license "wrong"\n'):
+                    self.rendered = good.replace(line, bad)
+                    self.assertEqual(self.invoke("--tag", tag), 1)
+                    self.assertEqual(self.head(), before)
+                self.rendered = good
+                self.assertEqual(self.invoke("--run-id", "123"), 0)
+                deno = next(call for call in reversed(self.calls) if call[0] == "deno")
+                self.assertEqual(deno[-1], licence)
+                self.assertNotEqual(self.head(), before)
 
     def test_manual_replay_requires_release_ci(self):
         self.assertEqual(self.invoke("--tag", TAG), 0)

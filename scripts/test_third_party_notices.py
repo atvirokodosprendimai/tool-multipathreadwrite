@@ -1,3 +1,6 @@
+import hashlib
+import json
+from pathlib import Path
 import os
 import sys
 import re
@@ -184,6 +187,32 @@ class GoStandardLibrary(unittest.TestCase):
 
 
 class Committed(unittest.TestCase):
+    def test_release_distributes_licences(self):
+        root = Path(__file__).resolve().parents[1]
+        plugin = root / "cmd/opencode/mrw-plugin"
+        apache = (root / "LICENSE").read_text(encoding="utf-8")
+        # Canonical ASF text and the prior LICENSE at a3b11bd5, with LF endings.
+        self.assertEqual(hashlib.sha256(apache.encode()).hexdigest(),
+                         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")
+        notice = (root / "NOTICE").read_text(encoding="utf-8")
+        prior = notice[notice.index("MIT License\n"):]
+        self.assertEqual(hashlib.sha256(prior.encode()).hexdigest(),
+                         "7af6e48cee030c3dc930dcb949f12b7042f7644e839f82a8be2d0a6064351b6c")
+        for name in ("LICENSE", "NOTICE"):
+            self.assertEqual((plugin / name).read_bytes(), (root / name).read_bytes())
+        package = json.loads((plugin / "package.json").read_text(encoding="utf-8"))
+        lock = json.loads((plugin / "package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(package["license"], "Apache-2.0")
+        self.assertEqual(lock["packages"][""]["license"], package["license"])
+
+        ci = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        for command in ("zip ", "tar -czf "):
+            lines = [line.split() for line in ci.splitlines() if line.strip().startswith(command)]
+            self.assertEqual(len(lines), 1, command)
+            for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"):
+                self.assertIn(name, lines[0])
+                self.assertIn("/blob/${{ github.sha }}/" + name + ")", ci)
+
     def test_the_committed_file_matches_go_mod(self):
         # The release gate, run as a test: THIRD_PARTY_NOTICES is the file the
         # graph of go.mod produces now, urfave/cli's notice included.

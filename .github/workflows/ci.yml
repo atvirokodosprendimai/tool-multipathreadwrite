@@ -401,15 +401,9 @@ jobs:
       # download AND an unpack; the archive exists because that is what people
       # expect to find on a release page.
       #
-      # The archive carries LICENSE, THIRD_PARTY_NOTICES and AGENTS.md alongside the
-      # README. LICENSE because a distributed binary without its licence terms is the
-      # gap the repository just closed, and shipping archives that omit it would
-      # reopen it one directory down. THIRD_PARTY_NOTICES because the binary also
-      # carries the modules it is built from, each with a notice to keep (#757); the
-      # release stops here, before anything is built, when a module's notice is
-      # missing or the file is stale. AGENTS.md because it is the agent-facing
-      # guidance, and someone who downloads a release has neither this repository
-      # nor the centralised skill — they are the case both of those structurally miss.
+      # Keep the project licence and the original MIT notice together. The
+      # dependency notices are checked before building each binary (#757).
+      # AGENTS.md gives guidance to people who download only the archive.
       - name: Build
         timeout-minutes: 5
         id: build
@@ -430,10 +424,10 @@ jobs:
 
           name="mrw_${{ matrix.goos }}_${{ matrix.goarch }}"
           if [ "${{ matrix.goos }}" = windows ]; then
-            zip "$name.zip" "$bin" README.md AGENTS.md LICENSE THIRD_PARTY_NOTICES
+            zip "$name.zip" "$bin" README.md AGENTS.md LICENSE NOTICE THIRD_PARTY_NOTICES
             echo "archive=$name.zip" >> "$GITHUB_OUTPUT"
           else
-            tar -czf "$name.tar.gz" "$bin" README.md AGENTS.md LICENSE THIRD_PARTY_NOTICES
+            tar -czf "$name.tar.gz" "$bin" README.md AGENTS.md LICENSE NOTICE THIRD_PARTY_NOTICES
             echo "archive=$name.tar.gz" >> "$GITHUB_OUTPUT"
           fi
 
@@ -486,6 +480,11 @@ jobs:
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
+          body: |
+            The archives include the [Apache License 2.0](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/LICENSE),
+            [original MIT notice](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/NOTICE) and
+            [third-party notices](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/THIRD_PARTY_NOTICES).
+            Keep these files with the binary if you download it separately.
           files: |
             dist/mrw-*
             dist/mrw_*
