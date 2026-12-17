@@ -59,3 +59,37 @@ func TestTheUnchangedAnswerCountsTheBytesItDidNotServe(t *testing.T) {
 		}
 	}
 }
+
+// The same path, size and reusable buffer can contain a different version.
+// The first range must not be licensed in the second version (ADR-005).
+func TestAdjacentRangesNoticeAnEqualSizeEdit(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "f")
+	old := bytes.Repeat([]byte("old\n"), 256)
+	fresh := bytes.Repeat([]byte("new\n"), 256)
+	if err := os.WriteFile(file, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := afterResolveFn
+	t.Cleanup(func() { afterResolveFn = prev })
+	calls := 0
+	afterResolveFn = func() {
+		calls++
+		if calls == 2 {
+			if err := os.WriteFile(file, fresh, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	specs := []Spec{
+		{Path: "f", Ranges: []Range{{Start: 1, End: 1}}},
+		{Path: "f", Ranges: []Range{{Start: 2, End: 2}}},
+	}
+	var out bytes.Buffer
+	obs, problems := Run(&out, root, specs, Options{Numbers: true})
+	o := obs["f"]
+	if problems != 0 || !bytes.Contains(out.Bytes(), []byte("1| old\n")) || !bytes.Contains(out.Bytes(), []byte("2| new\n")) ||
+		o.SHA != seen.SHA(fresh) || len(o.Spans) != 1 || o.Spans[0] != [2]int{2, 2} {
+		t.Fatalf("%d problems, observation %+v:\n%s", problems, o, out.String())
+	}
+}

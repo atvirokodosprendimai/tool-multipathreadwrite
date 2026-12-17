@@ -152,7 +152,7 @@ func TestBigFilesAreReadAloneAndSmallOnesTogether(t *testing.T) {
 		cur, bigCur, peak, bigAt int
 	)
 	prev := scanRead
-	scanRead = func(root *rooted.Reader, path string, budget int64) ([]byte, error) {
+	scanRead = func(root *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
 		fi, err := os.Stat(path)
 		if err != nil {
 			return nil, err
@@ -175,7 +175,7 @@ func TestBigFilesAreReadAloneAndSmallOnesTogether(t *testing.T) {
 			bigCur--
 		}
 		mu.Unlock()
-		return prev(root, path, budget)
+		return prev(root, path, budget, scratch)
 	}
 	t.Cleanup(func() { scanRead = prev })
 
@@ -211,7 +211,7 @@ func TestAFileThatOutgrewItsStatIsReadAlone(t *testing.T) {
 		retried              bool
 	)
 	prev := scanRead
-	scanRead = func(root *rooted.Reader, path string, budget int64) ([]byte, error) {
+	scanRead = func(root *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
 		grew := filepath.Base(path) == "s07.txt"
 		if grew && budget > 0 {
 			return nil, errBudget
@@ -235,7 +235,7 @@ func TestAFileThatOutgrewItsStatIsReadAlone(t *testing.T) {
 			growCur--
 		}
 		mu.Unlock()
-		return prev(root, path, budget)
+		return prev(root, path, budget, scratch)
 	}
 	t.Cleanup(func() { scanRead = prev })
 
@@ -269,10 +269,43 @@ func TestReadBudgetRefusesAFileOverItsBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if b, err := readBudgetWith(rd, at, 64); err != nil || len(b) != 64 {
+	if b, err := readBudgetWith(rd, at, 64, nil); err != nil || len(b) != 64 {
 		t.Fatalf("a file at its budget: %d bytes, err %v, want 64 and none", len(b), err)
 	}
-	if _, err := readBudgetWith(rd, over, 64); err != errBudget {
+	if _, err := readBudgetWith(rd, over, 64, nil); err != errBudget {
 		t.Fatalf("a file over its budget: err %v, want errBudget", err)
+	}
+}
+
+// Keep a pointer into each backing array so even a GC between reads
+// cannot make two fresh allocations look like the same buffer.
+func TestWalkReusesOneBufferPerScanSlot(t *testing.T) {
+	root := t.TempDir()
+	data := []byte(strings.Repeat("x", 4096))
+	const files = 3 * maxScanners
+	for i := range files {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprint(i)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var mu sync.Mutex
+	bufs := map[*byte]bool{}
+	prev := scanRead
+	scanRead = func(rd *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
+		b, err := prev(rd, path, budget, scratch)
+		if len(b) != 0 {
+			mu.Lock()
+			bufs[&b[0]] = true
+			mu.Unlock()
+		}
+		return b, err
+	}
+	t.Cleanup(func() { scanRead = prev })
+	specs, problems, err := Walk(root, nil, WalkOptions{Pattern: regexp.MustCompile("^x"), NoIgnore: true})
+	if err != nil || len(problems) != 0 || len(specs) != files {
+		t.Fatalf("%d matches, %v, %v", len(specs), problems, err)
+	}
+	if n := len(bufs); n == 0 || n > min(runtime.NumCPU(), maxScanners) {
+		t.Fatalf("used %d buffers for %d files", n, files)
 	}
 }

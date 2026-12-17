@@ -1,6 +1,9 @@
 package lines
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestCountAgreesWithSplit holds #822: Count is how a header-only read numbers a
 // file without building its lines, so it must give the number Split gives for
@@ -10,6 +13,13 @@ func TestCountAgreesWithSplit(t *testing.T) {
 		want, _, _ := Split(s)
 		if got := Count([]byte(s)); got != len(want) {
 			t.Errorf("Count(%q) = %d, Split returned %d lines", s, got, len(want))
+		}
+		var got []string
+		for line := range SplitSeq([]byte(s)) {
+			got = append(got, string(line))
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("SplitSeq(%q) = %q, want %q", s, got, want)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package read
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -172,7 +173,12 @@ func Walk(root string, paths []string, opt WalkOptions) ([]Spec, []Problem, erro
 	}
 	w := walker{root: root, absRoot: absRoot, opt: opt, seen: map[string]bool{}, nested: map[string]*ignorer{},
 		skipFiles: map[string]bool{}, skipDirs: map[string]bool{}, skipBin: map[string]bool{}, skipNested: map[string]bool{}, skipNames: map[string]bool{}, skipDevices: map[string]bool{}, skipLinks: map[string]bool{},
-		sem: make(chan struct{}, min(runtime.NumCPU(), maxScanners)), rd: rd, res: rooted.NewResolver(root)}
+		sem: make(chan []byte, min(runtime.NumCPU(), maxScanners)), rd: rd, res: rooted.NewResolver(root)}
+	prefix, _ := opt.Pattern.LiteralPrefix()
+	w.prefix = []byte(prefix)
+	for range cap(w.sem) {
+		w.sem <- nil
+	}
 	if !opt.NoIgnore {
 		w.ign = newIgnorer(absRoot)
 	}
@@ -191,6 +197,7 @@ type walker struct {
 	root     string
 	absRoot  string
 	opt      WalkOptions
+	prefix   []byte
 	seen     map[string]bool // cleaned root-relative paths already turned into specs
 	specs    []Spec
 	problems []Problem
@@ -205,7 +212,7 @@ type walker struct {
 	// past it, so flush rebuilds only what follows and never copies a batch twice.
 	settled int
 	pending map[string]*scanJob
-	sem     chan struct{}
+	sem     chan []byte // each available slot owns one scratch buffer
 	wg      sync.WaitGroup
 	big     sync.Mutex
 	// nested holds each checkout found below the root, by its root-relative
@@ -490,14 +497,14 @@ const maxScanners = 8
 // root the walk holds open (rooted.Reader), so a directory swapped for a link
 // after the walk found the file cannot lead outside it (#727). It is a variable
 // so a test can swap it for a counter of the reads in flight.
-var scanRead = func(rd *rooted.Reader, path string, budget int64) ([]byte, error) {
+var scanRead = func(rd *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
 	if rd == nil {
 		return nil, fs.ErrNotExist
 	}
 	if budget == 0 || budget >= maxFileBytes { // the cap is the tighter bound, and its refusal is worded by readCapped
 		return readCappedWith(rd, path)
 	}
-	return readBudgetWith(rd, path, budget)
+	return readBudgetWith(rd, path, budget, scratch)
 }
 
 // errBudget is readBudget's answer to a file longer than its budget.
@@ -508,7 +515,7 @@ var errBudget = errors.New("longer than the scan budget")
 // slot on the strength of a stat made earlier; a file that has grown since, or
 // a regular file whose stat underreports, must not be held whole beside seven
 // others (the Codex review of #525), so such a job is read again alone.
-func readBudgetWith(rd *rooted.Reader, path string, budget int64) ([]byte, error) {
+func readBudgetWith(rd *rooted.Reader, path string, budget int64, scratch []byte) ([]byte, error) {
 	f, fi, err := rd.Open(path)
 	if err != nil {
 		return nil, err
@@ -517,7 +524,7 @@ func readBudgetWith(rd *rooted.Reader, path string, budget int64) ([]byte, error
 	if fi.Mode().IsRegular() && fi.Size() > budget {
 		return nil, errBudget
 	}
-	b, err := readSized(f, fi.Size(), budget, nil)
+	b, err := readSized(f, fi.Size(), budget, scratch)
 	if err != nil {
 		return nil, err
 	}
@@ -531,13 +538,9 @@ func readBudgetWith(rd *rooted.Reader, path string, budget int64) ([]byte, error
 // it every job, a non-match too, stays in memory until the walk ends.
 const flushEvery = 256
 
-// bigFile is the size from which a file is read alone. Each read holds its
-// file whole in memory (ADR-104 reads to a 1 GiB cap), and a scan holds about
-// four times its size (the bytes, a string copy, the lines), so eight at once
-// would hold eight times what a serial walk does: eight 48 MiB files peaked
-// at about 1 GB resident against about 200 MB serially. Below this size the
-// worst case is 8 x 8 MiB x 4, about 256 MiB, under the serial peak for one
-// file at the 1 GiB cap.
+// bigFile is the size from which a file is read alone. Even a search
+// that stops matching early holds the whole file (up to ADR-104's cap),
+// so large reads must not multiply by the number of scan slots.
 const bigFile = 8 << 20
 
 // scanSlots is how many of the n scan slots a file of size bytes takes: one,
@@ -584,18 +587,20 @@ func (w *walker) offer(p, full string, discovered bool, size int64) {
 		w.pending = map[string]*scanJob{}
 	}
 	w.pending[j.key] = j
+	var scratch []byte
 	exclusive := size >= bigFile
 	held := scanSlots(size, cap(w.sem))
 	if exclusive {
 		w.takeAll()
 	} else {
-		w.sem <- struct{}{}
+		scratch = <-w.sem
 	}
 	w.wg.Add(1)
 	go func() {
 		defer func() {
 			for range held {
-				<-w.sem
+				w.sem <- scratch
+				scratch = nil
 			}
 			w.wg.Done()
 		}()
@@ -603,23 +608,32 @@ func (w *walker) offer(p, full string, discovered bool, size int64) {
 		if exclusive {
 			budget = 0
 		}
-		b, err := scanRead(w.rd, j.full, budget)
+		b, err := scanRead(w.rd, j.full, budget, scratch)
 		if errors.Is(err, errBudget) {
 			// Larger than the stat said: give the slot back and read it alone.
-			<-w.sem
+			w.sem <- nil
+			scratch = nil
 			held = 0
 			w.takeAll()
 			held = cap(w.sem)
-			b, err = scanRead(w.rd, j.full, 0)
+			budget = 0
+			b, err = scanRead(w.rd, j.full, 0, nil)
 		}
 		if err != nil {
 			j.err = err
 			return
 		}
+		if budget != 0 {
+			scratch = reuseBuffer(scratch, b)
+		}
+		// A required literal can rule out a file in one pass. Its presence
+		// cannot prove a match: even a literal may cross a line boundary.
+		if len(w.prefix) != 0 && !bytes.Contains(b, w.prefix) {
+			return
+		}
 		j.sniff = !w.opt.NoIgnore && lines.Unsplittable(b) != ""
-		ls, _, _, _ := split(b)
-		for _, l := range ls {
-			if w.opt.Pattern.MatchString(l) {
+		for l := range lines.SplitSeq(b) {
+			if w.opt.Pattern.Match(l) {
 				j.matched = true
 				break
 			}
@@ -634,7 +648,7 @@ func (w *walker) takeAll() {
 	w.big.Lock()
 	defer w.big.Unlock()
 	for range cap(w.sem) {
-		w.sem <- struct{}{}
+		<-w.sem // drop the small buffers before the exclusive read
 	}
 }
 

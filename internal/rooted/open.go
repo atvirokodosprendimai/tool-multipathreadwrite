@@ -315,6 +315,55 @@ func OpenRead(root, full string) (*os.File, fs.FileInfo, error) {
 	return rd.Open(full)
 }
 
+// ReadBatch holds at most one root for a sequence of freshly resolved
+// reads. It is local to one caller, unlike a walk's concurrent Reader.
+type ReadBatch struct {
+	rd  *Reader
+	dir fs.FileInfo
+}
+
+// Close releases the root held by the batch.
+func (b *ReadBatch) Close() {
+	if b.rd != nil {
+		b.rd.Close()
+		b.rd, b.dir = nil, nil
+	}
+}
+
+// Open is OpenRead for a batch. A nil batch holds the root for one open.
+func (b *ReadBatch) Open(root, full string) (*os.File, fs.FileInfo, error) {
+	if b == nil {
+		return OpenRead(root, full)
+	}
+	if rd := b.rd; rd != nil {
+		// Check the held directory against its current name, including a
+		// change of working directory. A link to the renamed directory
+		// can still pass SameFile but leave the old real path behind.
+		if (root == rd.abs || root == "." && sameAs(root, b.dir)) && sameAs(rd.abs, b.dir) {
+			resolved := RealAsFarAsItExists(full)
+			if Contains(rd.abs, resolved) {
+				return rd.openResolved(full, resolved)
+			}
+		}
+		b.Close()
+	}
+	rd, err := NewReader(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Leave other spellings (including links) and the search-only
+	// fallback to NewReader on every open.
+	if rd.r != nil && (root == rd.abs || root == ".") {
+		if fi, err := rd.r.Stat("."); err == nil {
+			b.rd, b.dir = rd, fi
+		}
+	}
+	if b.rd == nil {
+		defer rd.Close()
+	}
+	return rd.Open(full)
+}
+
 // Open opens for reading the file full, which Resolve returned for a path under
 // the root, and returns it with its descriptor's FileInfo (regular.OpenIn). A
 // path that resolves outside the root now is refused with Resolve's own error,
@@ -330,7 +379,12 @@ func (rd *Reader) Open(full string) (*os.File, fs.FileInfo, error) {
 			}
 		}
 	}
-	resolved := RealAsFarAsItExists(full)
+	return rd.openResolved(full, RealAsFarAsItExists(full))
+}
+
+// openResolved checks the current location and the opened descriptor.
+// A batch reuses the root handle, never the walk's path decisions.
+func (rd *Reader) openResolved(full, resolved string) (*os.File, fs.FileInfo, error) {
 	rel, err := filepath.Rel(rd.abs, resolved)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return nil, nil, &OutsideError{Path: full, Resolved: resolved, Root: rd.abs, Exists: true}
