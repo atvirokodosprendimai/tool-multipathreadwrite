@@ -34,7 +34,7 @@ var (
 func fakeAstGrepBin(t *testing.T) string {
 	t.Helper()
 	fakeAstOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "mrw-fake-ast-")
+		dir, err := os.MkdirTemp(binaryDir, "mrw-fake-ast-")
 		if err != nil {
 			fakeAstErr = err
 			return
