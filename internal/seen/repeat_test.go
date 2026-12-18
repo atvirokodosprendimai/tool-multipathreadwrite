@@ -90,6 +90,58 @@ func TestARepeatedReadStillPublishesNewEvidence(t *testing.T) {
 	}
 }
 
+// Missing keys split runs of untouched records just as existing keys do.
+// Reusing a touched row's span storage here would corrupt b when c is read.
+func TestOneReadMergesNewAndExistingKeysAmongUntouchedRanges(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	sub := filepath.Join(root, "sub")
+	for _, dir := range []string{filepath.Join(root, ".git"), sub} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const first = "a  1-2  b\n"
+	const rest = "c  w7-8|7-8,11-12  sub/c\nd    sub/d\ne  -  sub/e\nf  1-4  z\n"
+	path := plant(t, root, filepath.FromSlash(header+"\n"+first+"b  w2-3|2-3,6-8  sub/b\n"+rest))
+	obs := Ledger{
+		"b":  {SHA: "b", Spans: [][2]int{{6, 6}}},
+		"cc": {SHA: "new"},
+		"dd": {SHA: "more", Spans: [][2]int{}},
+	}
+	if err := BeginRead(sub).Record(obs); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.FromSlash(header + "\n" + first + "b  w2-3,6-6|2-3,6-8  sub/b\nc  w7-8|7-8,11-12  sub/c\n" +
+		"new  -  sub/cc\nd    sub/d\nmore    sub/dd\ne  -  sub/e\nf  1-4  z\n")
+	if got, err := os.ReadFile(path); err != nil || string(got) != want {
+		t.Fatalf("mixed read published %q, want %q (err %v)", got, want, err)
+	}
+}
+
+// A duplicate past the first block requires a full replay. The last row
+// for the key wins, and records on both sides of the duplicate survive.
+func TestOneReadRepairsALateDuplicateAcrossBlocks(t *testing.T) {
+	root, want := savedLedger(t, 600)
+	const key = "0000  ą "
+	rows := encodeLedger(want)
+	const middle = "  0300  ą \n"
+	offset := bytes.Index(rows, []byte(middle))
+	if offset < 0 {
+		t.Fatal("fixture is missing the middle record")
+	}
+	cut := offset + len(middle)
+	path := plant(t, root, string(rows[:cut])+"latest  1-2  "+key+"\n"+string(rows[cut:]))
+	obs := Ledger{key: {SHA: "latest", Spans: [][2]int{{5, 6}}}}
+	if err := BeginRead(root).Record(obs); err != nil {
+		t.Fatal(err)
+	}
+	want[key] = Observation{SHA: "latest", Spans: [][2]int{{1, 2}, {5, 6}}}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, encodeLedger(want)) {
+		t.Fatalf("replayed ledger lost or misordered observations: %v", err)
+	}
+}
+
 func TestARepeatedReadStillRepairsTheLedger(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	root := t.TempDir()
