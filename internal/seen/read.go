@@ -13,7 +13,7 @@ import (
 )
 
 // Read records the ledger's identity before reading content. A slow output
-// pipe may put a whole write (including a Drop) between reading and recording.
+// pipe may put a whole write (including a removal) between reading and recording.
 type Read struct {
 	root, path string
 	before     os.FileInfo

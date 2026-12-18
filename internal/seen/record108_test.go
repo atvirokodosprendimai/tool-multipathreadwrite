@@ -1,6 +1,7 @@
 package seen
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -36,6 +37,13 @@ func TestALedgerRecordTheWriterSavesTheLoaderReads(t *testing.T) {
 	old := maxRecordBytes
 	t.Cleanup(func() { maxRecordBytes = old })
 	maxRecordBytes = 1000
+	// Dropping the line must not leave the ledger backed by a buffer
+	// large enough to hold all 10,000 spans until the sync finishes.
+	longRecord := Observation{SHA: sha, Spans: spans}
+	buf := encodeLedger(Ledger{"a.txt": longRecord})
+	if int64(cap(buf)) >= recordSize("a.txt", longRecord) {
+		t.Errorf("omitted line retained a %d-byte ledger buffer", cap(buf))
+	}
 	small := t.TempDir()
 	// b.txt first: a save that wrote a.txt's long record would make the next
 	// Load discard the whole ledger, b.txt with it. Recorded the other way
@@ -43,7 +51,7 @@ func TestALedgerRecordTheWriterSavesTheLoaderReads(t *testing.T) {
 	if err := Record(small, map[string]Observation{"b.txt": {SHA: sha}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := Record(small, map[string]Observation{"a.txt": {SHA: sha, Spans: spans}}); err != nil {
+	if err := Record(small, map[string]Observation{"a.txt": longRecord}); err != nil {
 		t.Fatalf("a Record of a record over the bound failed: %v", err)
 	}
 	l, err = Load(small)
@@ -67,5 +75,66 @@ func TestALedgerRecordTheWriterSavesTheLoaderReads(t *testing.T) {
 	}
 	if l, err := Load(small); err != nil || len(l) != 0 {
 		t.Errorf("a ledger line past the bound loaded %d record(s), %v; want an empty ledger and no error", len(l), err)
+	}
+}
+
+// A rejected last record must not copy a nearly full buffer of valid lines.
+func TestOmittedRecordDoesNotGrowLedger(t *testing.T) {
+	old := maxRecordBytes
+	t.Cleanup(func() { maxRecordBytes = old })
+	maxRecordBytes = 1000
+	sha := strings.Repeat("a", 64)
+	l := Ledger{}
+	for i := range 13 {
+		l[fmt.Sprintf("a%02d", i)] = Observation{SHA: sha}
+	}
+	prefix := encodeLedger(l)
+
+	// A count of spans alone cannot decide this: 100 short ranges fit,
+	// but four-digit endpoints put this line over the limit.
+	shown := make([][2]int, 100)
+	for i := range shown {
+		n := 1000 + 2*i
+		shown[i] = [2]int{n, n}
+	}
+	l["z"] = Observation{SHA: sha, Written: true, Shown: shown}
+	got := encodeLedger(l)
+	if string(got) != string(prefix) {
+		t.Fatal("omitting the last record changed the ledger bytes")
+	}
+	if cap(got) > cap(prefix) {
+		t.Fatalf("omitting the last record grew the ledger buffer from %d to %d bytes", cap(prefix), cap(got))
+	}
+}
+
+func TestLedgerEncodingDoesNotAllocatePerEntry(t *testing.T) {
+	const entries = 256
+	o := Observation{
+		SHA: strings.Repeat("a", 64), Written: true,
+		Shown: [][2]int{{1, 2}}, Spans: [][2]int{{1, 4}, {9, 9}},
+	}
+	l := Ledger{}
+	var want strings.Builder
+	want.WriteString(header + "\n")
+	for i := range entries {
+		key := fmt.Sprintf("%03d  ą", i)
+		l[key] = o
+		want.WriteString(o.SHA + "  w1-2|1-4,9-9  " + key + "\n")
+	}
+	// The longer key sorts between two fitting lines. Omitting it must
+	// leave both neighbours intact, including their spaces and final LF.
+	old := maxRecordBytes
+	t.Cleanup(func() { maxRecordBytes = old })
+	maxRecordBytes = int64(len(o.SHA + "  w1-2|1-4,9-9  000  ą\n"))
+	l["000  ą!"] = o
+	l["a\nb"] = o
+
+	var got []byte
+	allocs := testing.AllocsPerRun(3, func() { got = encodeLedger(l) })
+	if string(got) != want.String() {
+		t.Fatal("ledger bytes differ at the record limit")
+	}
+	if allocs >= entries {
+		t.Fatalf("%.0f allocations encoding %d entries", allocs, entries)
 	}
 }

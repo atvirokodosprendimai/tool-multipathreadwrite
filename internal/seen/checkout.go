@@ -26,8 +26,7 @@ func storedKey(prefix, key string) string {
 }
 
 // within is the checkout's ledger as root sees it: the relative keys under
-// prefix, without it. The rest of the checkout stays in the file; Record and
-// Drop work on the whole ledger, never on this view.
+// prefix, without it. Record updates the whole ledger, never this view.
 func within(l Ledger, prefix string) Ledger {
 	if prefix == "" {
 		return l
