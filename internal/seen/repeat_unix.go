@@ -1,11 +1,10 @@
-//go:build darwin || linux
+//go:build darwin || (linux && (amd64 || arm64))
 
 package seen
 
 import (
 	"os"
 	"path/filepath"
-	"runtime"
 	"syscall"
 	"time"
 )
@@ -16,8 +15,9 @@ const canRefresh = true
 // private file we loaded, never a link target. Any uncertainty (including a
 // coarse or backwards clock) leaves publication to the normal synced save.
 func (r *repeatRead) refresh() bool {
-	const writeAccess = 2 // W_OK
-	if r.info.Mode() != 0o600 || syscall.Access(filepath.Dir(r.path), writeAccess) != nil {
+	const writeSearch = 3 // W_OK | X_OK
+	parent := filepath.Dir(r.path)
+	if r.info.Mode() != 0o600 || syscall.Access(parent, writeSearch) != nil {
 		return false
 	}
 	f, err := os.OpenFile(r.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -31,13 +31,15 @@ func (r *repeatRead) refresh() bool {
 		return false
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || st.Nlink != 1 {
+	if !ok || st.Nlink != 1 || int(st.Uid) != os.Geteuid() || !plainMetadata(f) {
 		return false
 	}
-	// On Darwin an ACL can allow writes and timestamp updates but
-	// deny replacement on the file or removal of children in its parent.
-	const deleteOK = 1 << 12 // _DELETE_OK in sys/unistd.h
-	if runtime.GOOS == "darwin" && syscall.Access(r.path, deleteOK) != nil {
+	dir, err := os.OpenFile(parent, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = dir.Close() }()
+	if !plainMetadata(dir) {
 		return false
 	}
 	now := time.Now()

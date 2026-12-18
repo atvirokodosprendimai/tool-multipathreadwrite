@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build darwin || (linux && (amd64 || arm64))
 
 package seen
 
@@ -21,6 +21,14 @@ func TestARepeatedReadKeepsTheFileWhenDescriptorTimestampsWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = probe.Close() }()
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dir.Close() }()
+	// Probe independently so an always-false eligibility check fails here.
+	requirePlainFixture(t, dir)
+	requirePlainFixture(t, probe)
 	past := time.Unix(1_700_000_000, 0)
 	tv := syscall.NsecToTimeval(past.UnixNano())
 	if err := syscall.Futimes(int(probe.Fd()), []syscall.Timeval{tv, tv}); err != nil {
