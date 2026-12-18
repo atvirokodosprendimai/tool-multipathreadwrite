@@ -7,8 +7,8 @@ Read the parts you need, then put the changes in one plan. mrw validates the who
 before changing any file, including checking that it has read the existing lines you want
 to edit. If validation fails, no files change. The output tells you what happened to each edit.
 
-**Status: stable at v1.102.0 (2026-12-18), the tag cut from `dff1e661`.**
-All 59 [release validation probes](docs/break/campaign-v1.102.0.txt) returned the same exit codes as v1.101.0.
+**Status: stable at v1.103.0 (2026-12-18), the tag cut from `3065653c`.**
+All 59 [release validation probes](docs/break/campaign-v1.103.0.txt) returned the same exit codes as v1.102.0.
 See [updating mrw](UPDATE.md) when choosing or upgrading a binary. Keep a benchmark's chosen version pinned.
 
 ## Quick start
