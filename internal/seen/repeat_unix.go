@@ -15,6 +15,11 @@ const canRefresh = true
 // private file we loaded, never a link target. Any uncertainty (including a
 // coarse or backwards clock) leaves publication to the normal synced save.
 func (r *repeatRead) refresh() bool {
+	// Access checks real IDs, but creating the replacement uses effective
+	// IDs. Leave that decision to the save when they differ.
+	if os.Getuid() != os.Geteuid() || os.Getgid() != os.Getegid() {
+		return false
+	}
 	const writeSearch = 3 // W_OK | X_OK
 	parent := filepath.Dir(r.path)
 	if r.info.Mode() != 0o600 || syscall.Access(parent, writeSearch) != nil {
