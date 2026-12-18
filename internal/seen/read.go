@@ -35,8 +35,8 @@ func BeginRead(root string) Read {
 	return Read{root: root, path: path, before: info, uncertain: uncertain}
 }
 
-// Every save replaces the ledger. Only if it could have changed do we need
-// to check conflicting or absent entries on disk, under the ledger lock.
+// A new ledger changes the file identity. A repeated read of identical
+// evidence can instead advance the timestamp. Either orders a late reader.
 func (r Read) changed() bool {
 	if r.uncertain {
 		return true
