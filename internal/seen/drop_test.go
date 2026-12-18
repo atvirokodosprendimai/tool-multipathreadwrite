@@ -82,15 +82,11 @@ func TestARenamePublishesTheRemovalAndReplacementTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	locks, saves := 0, 0
-	publish := writeLedger
 	beforeLock = func() { locks++ }
-	writeLedger = func(path string, data []byte, mode os.FileMode) error {
-		saves++
-		return publish(path, data, mode)
-	}
+	afterSave = func() { saves++ }
 	t.Cleanup(func() {
 		beforeLock = nil
-		writeLedger = publish
+		afterSave = nil
 	})
 	if err := Record(root, map[string]Observation{"dst": {SHA: sha, Written: true}}, "src", "dst"); err != nil {
 		t.Fatal(err)

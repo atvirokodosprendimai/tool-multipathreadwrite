@@ -1041,9 +1041,9 @@ func mergeSpans(in [][2]int) [][2]int {
 	return out
 }
 
-// Count publications in tests: an unlocked reader can see a first save
-// even when a writer holds the same lock through a second one.
-var writeLedger = state.WriteSynced
+// afterSave lets tests count publications. An unlocked reader can see
+// an intermediate save even if the writer never releases its lock.
+var afterSave func()
 
 // save writes the whole ledger, sorted so the file diffs cleanly and two runs
 // produce the same bytes.
@@ -1056,8 +1056,11 @@ func save(root string, l Ledger) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if err := writeLedger(path, encodeLedger(l), 0o600); err != nil {
+	if err := state.WriteSynced(path, encodeLedger(l), 0o600); err != nil {
 		return ledgerNotUpdated(err)
+	}
+	if afterSave != nil {
+		afterSave()
 	}
 	return nil
 }
