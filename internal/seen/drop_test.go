@@ -41,6 +41,11 @@ func TestALateReadCannotRestoreAnUnrecordedRemoval(t *testing.T) {
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Removing "gone" leaves these bytes unchanged. The ledger identity
+	// must still change before the delayed reader commits.
+	if err := Record(root, map[string]Observation{"keep": {SHA: SHA(body)}}); err != nil {
+		t.Fatal(err)
+	}
 	late := BeginRead(root)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -58,6 +63,9 @@ func TestALateReadCannotRestoreAnUnrecordedRemoval(t *testing.T) {
 	if _, ok := l["gone"]; ok {
 		t.Fatalf("the late read restored a removed path: %v", l)
 	}
+	if l["keep"].SHA != SHA(body) {
+		t.Fatalf("the unrelated record changed: %v", l)
+	}
 }
 
 // An unlink and a rename onto the same name must not publish the gap
@@ -73,23 +81,22 @@ func TestARenamePublishesTheRemovalAndReplacementTogether(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	locks := 0
-	beforeLock = func() {
-		locks++
-		l, err := Load(root)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if l["src"].SHA != sha || l["dst"].SHA != sha {
-			t.Fatalf("a reader saw a partly updated ledger: %v", l)
-		}
+	locks, saves := 0, 0
+	publish := writeLedger
+	beforeLock = func() { locks++ }
+	writeLedger = func(path string, data []byte, mode os.FileMode) error {
+		saves++
+		return publish(path, data, mode)
 	}
-	t.Cleanup(func() { beforeLock = nil })
+	t.Cleanup(func() {
+		beforeLock = nil
+		writeLedger = publish
+	})
 	if err := Record(root, map[string]Observation{"dst": {SHA: sha, Written: true}}, "src", "dst"); err != nil {
 		t.Fatal(err)
 	}
-	if locks != 1 {
-		t.Fatalf("one rename took the ledger lock %d times", locks)
+	if locks != 1 || saves != 1 {
+		t.Fatalf("one rename took %d ledger locks and published %d times", locks, saves)
 	}
 	l, err := Load(root)
 	if err != nil {

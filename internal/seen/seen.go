@@ -678,15 +678,9 @@ func parseSpans(s string) [][2]int {
 	return out
 }
 
-func formatSpans(o Observation) string {
-	var b strings.Builder
-	encodeSpans(&b, o)
-	return b.String()
-}
-
-// A nil destination counts the exact on-disk bytes without constructing a
-// second copy of the record merely to check its size (ADR-108).
-func encodeSpans(dst *strings.Builder, o Observation) int64 {
+// A nil destination counts the exact on-disk bytes. When writing, stop once
+// the spans alone force the caller to discard the entire record (ADR-108).
+func encodeSpans(dst *bytes.Buffer, o Observation) int64 {
 	var n int64
 	emit := func(p []byte) {
 		n += int64(len(p))
@@ -697,6 +691,9 @@ func encodeSpans(dst *strings.Builder, o Observation) int64 {
 	runs := func(spans [][2]int) {
 		var buf [42]byte // two signed 64-bit decimals, a comma and a dash
 		for i, s := range spans {
+			if dst != nil && n > maxRecordBytes {
+				return
+			}
 			p := buf[:0]
 			if i != 0 {
 				p = append(p, ',')
@@ -1044,6 +1041,10 @@ func mergeSpans(in [][2]int) [][2]int {
 	return out
 }
 
+// Count publications in tests: an unlocked reader can see a first save
+// even when a writer holds the same lock through a second one.
+var writeLedger = state.WriteSynced
+
 // save writes the whole ledger, sorted so the file diffs cleanly and two runs
 // produce the same bytes.
 func save(root string, l Ledger) error {
@@ -1055,34 +1056,49 @@ func save(root string, l Ledger) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	if err := writeLedger(path, encodeLedger(l), 0o600); err != nil {
+		return ledgerNotUpdated(err)
+	}
+	return nil
+}
+
+// encodeLedger produces the sorted on-disk bytes for one save.
+func encodeLedger(l Ledger) []byte {
 	paths := make([]string, 0, len(l))
-	for p := range l {
+	var size int64
+	for p, o := range l {
+		// A key holding a line feed would be read back as two records (ADR-161).
+		base := recordBaseSize(p, o)
+		if !Recordable(p) || base > maxRecordBytes {
+			continue
+		}
+		// Estimate a whole-file line ("  -  " and LF) plus a short run
+		// (",1-2") per range. Counting exactly would encode long spans twice.
+		size += base + 1
+		size += 4 * (int64(len(o.Spans)) + int64(len(o.Shown)))
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s%d %s\n", headerTag, formatVersion, writerName())
+	// Limit the initial reservation even if many records will be omitted.
+	b.Grow(int(min(size, maxRecordBytes)))
 	for _, p := range paths {
-		// A key holding a line feed would be read back as two records, the
-		// second one written by a file or directory name (the Codex review of
-		// ADR-161 T11): it is left out, as an unreadable record is, and that
-		// file needs reading again.
-		if !Recordable(p) {
-			continue
+		start := b.Len()
+		o := l[p]
+		b.WriteString(o.SHA)
+		b.WriteString("  ")
+		encodeSpans(&b, o)
+		b.WriteString("  ")
+		b.WriteString(p)
+		b.WriteByte('\n')
+		// ADR-108: leave out the entire line if the loader could not read it.
+		if int64(b.Len()-start) > maxRecordBytes {
+			b.Truncate(start)
 		}
-		line := fmt.Sprintf("%s  %s  %s\n", l[p].SHA, formatSpans(l[p]), p)
-		// ADR-108: a record the loader could not read back is left out, so
-		// that file needs reading again; merging its spans would license gaps.
-		if int64(len(line)) > maxRecordBytes {
-			continue
-		}
-		b.WriteString(line)
 	}
-	if err := state.WriteSynced(path, b.Bytes(), 0o600); err != nil {
-		return ledgerNotUpdated(err)
-	}
-	return nil
+	return b.Bytes()
 }
 
 // Recordable says whether the ledger can hold a record under key k: a key holding
@@ -1090,10 +1106,14 @@ func save(root string, l Ledger) error {
 // carriage return is part of a key the ledger keeps (ADR-068).
 func Recordable(k string) bool { return !strings.Contains(k, "\n") }
 
+// recordBaseSize counts the SHA, key, both pairs of spaces and final LF.
+func recordBaseSize(k string, o Observation) int64 {
+	return int64(len(o.SHA)) + int64(len(k)) + 5
+}
+
 // recordSize is the length of the ledger line for o under key k.
 func recordSize(k string, o Observation) int64 {
-	// Two pairs of spaces and the final LF surround the spans and key.
-	return int64(len(o.SHA)) + int64(len(k)) + 5 + encodeSpans(nil, o)
+	return recordBaseSize(k, o) + encodeSpans(nil, o)
 }
 
 // recordWith is the record the ledger would hold after recording o: o merged

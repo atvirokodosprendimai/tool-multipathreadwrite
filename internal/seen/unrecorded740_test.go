@@ -1,6 +1,7 @@
 package seen
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -44,6 +45,12 @@ func TestCheckingAnOrderedRecordDoesNotAllocatePerSpan(t *testing.T) {
 	if allocs > 2 {
 		t.Fatalf("%.0f allocations checking 2000 ordered spans", allocs)
 	}
+}
+
+func formatSpans(o Observation) string {
+	var b bytes.Buffer
+	encodeSpans(&b, o)
+	return b.String()
 }
 
 func TestSpanEncodingAndSize(t *testing.T) {
