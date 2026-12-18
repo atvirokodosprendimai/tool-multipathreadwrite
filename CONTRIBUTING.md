@@ -98,7 +98,7 @@ job re-matches with a regex and everything downstream gates on it —
 amd64 and arm64, windows on amd64) and publish as raw binaries, conventional
 archives, and a `SHA256SUMS.txt`.
 
-The README **Status** line names the **tagged** SHA (`v1.101.0` is `cd4d34f8`),
+The README **Status** line names the **tagged** SHA (`v1.102.0` is `dff1e661`),
 never a later squash or docs commit. Bump it only when a new tag is cut.
 
 ## Licence
