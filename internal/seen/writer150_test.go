@@ -93,6 +93,30 @@ func TestALedgerNamesItsWriter(t *testing.T) {
 	}
 }
 
+func TestANewerLedgerWithoutAWriterNameIsStillProtected(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	body := "#mrw-seen v7\nfuture record\n"
+	path := plant(t, root, body)
+	read := BeginRead(root)
+	obs := Ledger{"a": {SHA: "new"}}
+	if err := read.Record(obs); err != nil {
+		t.Fatal(err)
+	}
+	if err := read.RecordQuiet(nil, obs); err == nil || !strings.Contains(err.Error(), "newer mrw") {
+		t.Fatalf("quiet read reported %v", err)
+	}
+	if err := Unrecorded(root, obs); err == nil || !strings.Contains(err.Error(), "newer mrw") {
+		t.Fatalf("licence check reported %v", err)
+	}
+	if n, err := Forget(root); n != 0 || err == nil || !strings.Contains(err.Error(), "newer mrw") {
+		t.Fatalf("forget reported %d, %v", n, err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != body {
+		t.Fatalf("newer ledger changed: %q, %v", got, err)
+	}
+}
+
 // ADR-150 Decision 2: a format newer than this mrw's licenses nothing, is not
 // stale, is reported with its writer, and is never written over.
 func TestANewerLedgerIsNeitherUsedNorOverwritten(t *testing.T) {

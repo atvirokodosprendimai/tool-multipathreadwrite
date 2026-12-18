@@ -329,42 +329,42 @@ func printable(s string) string {
 // relative to it (ADR-161 Decision 14).
 func Load(root string) (Ledger, error) {
 	top, prefix := state.Checkout(root)
-	l, err := loadAll(top)
+	l, _, err := loadLedger(top, nil)
 	if err != nil {
 		return nil, err
 	}
 	return within(l, prefix), nil
 }
 
-// loadAll is the whole ledger of the checkout whose top is top.
-func loadAll(top string) (Ledger, error) {
-	return loadLedger(top, nil)
-}
+const ledgerBlockBytes = 8 << 10
 
-func loadLedger(top string, prior *repeatRead) (Ledger, error) {
+// loadLedger checks the format and reads the entries from the same open
+// file. A non-nil second result protects a newer ledger from replacement,
+// even when its header names no writer (ADR-150). With prior, untouched
+// records can stay in prior.kept instead of the returned map.
+func loadLedger(top string, prior *repeatRead) (Ledger, *string, error) {
 	path, err := ReadPath(top)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// ADR-109: a legacy ledger sits in the checkout; one that is not a regular
 	// file licenses nothing, and is not waited on.
 	f, info, err := regular.Open(path)
 	if os.IsNotExist(err) || errors.Is(err, regular.ErrNotRegular) {
-		return Ledger{}, nil
+		return Ledger{}, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
 	// Scan the header on its own. Afterwards, a block of complete lines
 	// can share one immutable string instead of copying each scanner token.
-	const blockBytes = 8 << 10
 	var grouped bool
 	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
 		if grouped {
-			if i := bytes.LastIndexByte(data[:min(len(data), blockBytes)], '\n'); i >= 0 {
+			if i := bytes.LastIndexByte(data[:min(len(data), ledgerBlockBytes)], '\n'); i >= 0 {
 				return i + 1, data[:i], nil
 			}
 		}
@@ -376,7 +376,7 @@ func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 	initial := min(64<<10, maxRecordBytes, max(4096, info.Size()))
 	sc.Buffer(make([]byte, initial), int(maxRecordBytes))
 	if !sc.Scan() {
-		return Ledger{}, sc.Err()
+		return Ledger{}, nil, sc.Err()
 	}
 	// A ledger without the current header is DISCARDED, not parsed.
 	//
@@ -392,14 +392,17 @@ func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 	// observations, so the worst it costs is one re-read, and the failure
 	// direction is a refusal rather than a wrong write.
 	header := sc.Text()
-	if f, _ := readHeader(header); f != formatCurrent {
+	switch f, w := readHeader(header); f {
+	case formatNewer:
+		return Ledger{}, new(w), nil
+	case formatOlder:
 		// EMPTY and nil, not an error. A stale ledger is a recoverable
 		// condition: Record calls Load first, so returning an error here would
 		// stop save from ever running, the v2 header would never be written,
 		// and every later run would hit the same stale file. The ledger could
 		// never heal itself. Staleness travels out of band instead — see
 		// IsStale, which the CLI consults to say so once.
-		return Ledger{}, nil
+		return Ledger{}, nil, nil
 	}
 	if prior != nil && path == prior.path && header == ledgerHeader() {
 		prior.info = info
@@ -420,14 +423,24 @@ func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 			n++
 			sha, rest, _ := strings.Cut(line, "  ")
 			_, path, _ := strings.Cut(rest, "  ")
-			if n >= 8192 || len(line) > blockBytes || sha == "" || path <= last {
+			if n >= 8192 || len(line) > ledgerBlockBytes || sha == "" || path <= last {
 				grouped = false
 				break
 			}
 			last = path
 		}
+		// Once a read needs at most half the entries, validate the rest
+		// directly. The map estimate bounds preallocation, not ledger size.
+		if grouped && prior != nil && prior.info != nil && len(prior.want) <= n/2 {
+			var selected Ledger
+			selected, blocks = prior.selectRecords(blocks, sc)
+			if selected != nil {
+				return selected, nil, nil
+			}
+			prior.info = nil
+			grouped = false
+		}
 	}
-
 	// The estimate never decides what is licensed. Parse the entire last
 	// block even if the estimate stopped partway through it.
 	l := make(Ledger, n)
@@ -438,11 +451,12 @@ func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 		p, obs, ok := parseLine(line)
 		// Never grow a second large buffer for a sparse record that the
 		// incoming read might replace with a whole-file licence.
-		if prior != nil && len(line) > blockBytes {
+		if prior != nil && len(line) > ledgerBlockBytes {
 			prior.info = nil
 		}
 		if prior != nil && prior.info != nil {
 			prior.checkLine(line, p, obs)
+			prior.paths = append(prior.paths, p)
 		}
 		if ok {
 			l[p] = obs
@@ -453,7 +467,9 @@ func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 			add(line)
 		}
 	}
-	for !grouped && sc.Scan() {
+	// Never resume a failed scanner. A second Scan after ErrTooLong can
+	// return the very bytes it rejected as an unterminated final record.
+	for !grouped && sc.Err() == nil && sc.Scan() {
 		add(sc.Text())
 	}
 	// ADR-108: a line past the bound can only be an older binary's; it is
@@ -462,9 +478,9 @@ func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 		if prior != nil {
 			prior.info = nil
 		}
-		return Ledger{}, nil
+		return Ledger{}, nil, nil
 	}
-	return l, sc.Err()
+	return l, nil, sc.Err()
 }
 
 // IsStale reports whether a ledger exists on disk that this mrw will not
@@ -685,6 +701,7 @@ func parseLine(text string) (string, Observation, bool) {
 
 // parseRecord checks the wire format even with a nil destination. A damage
 // scan needs the same verdict as Load without expanding the span lists.
+// A non-nil destination lends its previous span storage to the next record.
 func parseRecord(text string, dst *Observation) (string, bool) {
 	// Nothing is trimmed: the writer emits the path verbatim as the last field,
 	// so trimming the line turned an observation of "x " into a licence for "x"
@@ -702,9 +719,10 @@ func parseRecord(text string, dst *Observation) (string, bool) {
 		shownPart, licensedPart, partial := strings.Cut(spans[1:], "|")
 		if spanShaped(shownPart) && (!partial || spanShaped(licensedPart)) {
 			if dst != nil {
-				*dst = Observation{SHA: sha, Written: true, Shown: parseSpans(shownPart)}
+				spans := dst.Spans
+				*dst = Observation{SHA: sha, Written: true, Shown: parseSpans(shownPart, dst.Shown)}
 				if partial {
-					dst.Spans = parseSpans(licensedPart)
+					dst.Spans = parseSpans(licensedPart, spans)
 				}
 			}
 			return path, true
@@ -719,7 +737,7 @@ func parseRecord(text string, dst *Observation) (string, bool) {
 		return "", false
 	}
 	if dst != nil {
-		*dst = Observation{SHA: sha, Spans: parseSpans(spans)}
+		*dst = Observation{SHA: sha, Spans: parseSpans(spans, dst.Spans)}
 	}
 	return path, true
 }
@@ -739,7 +757,7 @@ func spanShaped(s string) bool {
 }
 
 // parseSpans reads "-" (whole file), "" (nothing served) or "1-5,20-30".
-func parseSpans(s string) [][2]int {
+func parseSpans(s string, reuse [][2]int) [][2]int {
 	switch s {
 	case "-":
 		return nil
@@ -748,7 +766,10 @@ func parseSpans(s string) [][2]int {
 	}
 	// Each encoded run uses at least "1-1" and a separator. A long
 	// malformed string of commas alone must not size the slice by its count.
-	out := make([][2]int, 0, min(strings.Count(s, ",")+1, (len(s)+1)/4))
+	out := reuse[:0]
+	if n := min(strings.Count(s, ",")+1, (len(s)+1)/4); out == nil || cap(out) < n {
+		out = make([][2]int, 0, n)
+	}
 	for part := range strings.SplitSeq(s, ",") {
 		lo, hi, ok := strings.Cut(part, "-")
 		if !ok {
@@ -820,15 +841,14 @@ var beforeLock func()
 func Forget(root string) (int, error) {
 	n := 0
 	err := withLock(root, func() error {
-		// ADR-150: a newer mrw's ledger is never written over, and unlike a
-		// read or a drop this call was asked to change it, so it says so.
-		if writer, newer, err := Newer(root); err == nil && newer {
-			return errors.New(strings.TrimPrefix(NewerNotice(writer), "mrw: "))
-		}
 		top, _ := state.Checkout(root)
-		l, err := loadAll(top)
+		l, newer, err := loadLedger(top, nil)
 		if err != nil {
 			return ledgerNotRead(err)
+		}
+		// Unlike a read, this call was asked to change the ledger.
+		if newer != nil {
+			return errors.New(strings.TrimPrefix(NewerNotice(*newer), "mrw: "))
 		}
 		n = len(l)
 		return save(top, Ledger{})
@@ -896,19 +916,20 @@ func (r Read) RecordWithin(obs map[string]Observation, wait time.Duration) error
 // absent: a read already in flight must notice the change and recheck it.
 func (r Read) merged(sets []map[string]Observation, required map[string]Observation, gone []string) error {
 	root := r.root
-	// ADR-150: a newer mrw's ledger is never written over, so this read
-	// records nothing.
-	if _, newer, err := Newer(root); err == nil && newer {
-		return Unrecorded(root, required)
-	}
 	top, prefix := state.Checkout(root)
 	var prior *repeatRead
 	if canRefresh && r.before != nil && !r.uncertain && required == nil && len(sets) == 1 && len(gone) == 0 {
-		prior = &repeatRead{path: r.path}
+		prior = &repeatRead{path: r.path, prefix: prefix, want: sets[0]}
 	}
-	l, err := loadLedger(top, prior)
+	l, newer, err := loadLedger(top, prior)
 	if err != nil {
 		return ledgerNotRead(err)
+	}
+	if newer != nil {
+		if len(licensedPaths(required)) != 0 {
+			return newerUnrecorded(*newer)
+		}
+		return nil
 	}
 	if prior != nil && (prior.info == nil || prior.size != prior.info.Size()) {
 		prior = nil
@@ -934,11 +955,9 @@ func (r Read) merged(sets []map[string]Observation, required map[string]Observat
 			if held && old.SHA == o.SHA && recordSize(k, nr) > maxRecordBytes {
 				continue
 			}
-			if o.Written {
-				prior = nil
-			} else if prior != nil && (!held || !sameRecord(old, nr)) {
+			if prior != nil && (o.Written || !held || !sameRecord(old, nr)) {
 				identical = false
-				if !held {
+				if !held && prior.paths != nil {
 					prior.paths = append(prior.paths, k)
 				}
 			}
@@ -954,9 +973,7 @@ func (r Read) merged(sets []map[string]Observation, required map[string]Observat
 		if identical && prior.refresh() {
 			return nil
 		}
-		// Reuse the sorted prefix, including when a read added keys.
-		// Every saved record still goes through the normal size check.
-		return saveBytes(top, encodeKeys(l, prior.paths))
+		return saveBytes(top, encodeKeys(l, prior.paths, prior.kept))
 	}
 	return save(top, l)
 }
@@ -1180,10 +1197,10 @@ func saveBytes(root string, data []byte) error {
 
 // encodeLedger produces the sorted on-disk bytes for one save.
 func encodeLedger(l Ledger) []byte {
-	return encodeKeys(l, nil)
+	return encodeKeys(l, nil, nil)
 }
 
-func encodeKeys(l Ledger, keys []string) []byte {
+func encodeKeys(l Ledger, keys []string, kept []keptBlock) []byte {
 	paths := keys[:0]
 	if keys == nil {
 		paths = make([]string, 0, len(l))
@@ -1224,6 +1241,9 @@ func encodeKeys(l Ledger, keys []string) []byte {
 			add(p, l[p])
 		}
 	}
+	for _, block := range kept {
+		size += int64(len(block.text)) + 1
+	}
 	sort.Strings(paths)
 
 	var b bytes.Buffer
@@ -1231,8 +1251,15 @@ func encodeKeys(l Ledger, keys []string) []byte {
 	b.WriteByte('\n')
 	// Bound the initial reservation even for a large ledger.
 	b.Grow(int(min(size, maxRecordBytes)))
-	for _, p := range paths {
-		encodeRecord(&b, p, l[p])
+	// Merge the untouched, sorted rows with the freshly encoded keys.
+	for len(kept) > 0 || len(paths) > 0 {
+		if len(paths) == 0 || len(kept) > 0 && kept[0].last < paths[0] {
+			b.WriteString(kept[0].text)
+			kept = kept[1:]
+		} else {
+			encodeRecord(&b, paths[0], l[paths[0]])
+			paths = paths[1:]
+		}
 		b.WriteByte('\n')
 	}
 	return b.Bytes()
@@ -1364,17 +1391,19 @@ func Unrecorded(root string, obs map[string]Observation) error {
 	if len(paths) == 0 {
 		return nil
 	}
-	// A newer mrw's ledger is left as it is, so nothing this read licensed was
-	// recorded (ADR-150); a licence-only read says so instead of claiming it.
-	if w, newer, err := Newer(root); err == nil && newer {
-		return fmt.Errorf("the read ledger was written by a newer mrw (%s) and is left as it is, so nothing this read licensed was recorded", w)
-	}
 	top, prefix := state.Checkout(root)
-	l, err := loadAll(top)
+	l, newer, err := loadLedger(top, nil)
 	if err != nil {
 		return ledgerNotRead(err)
 	}
+	if newer != nil {
+		return newerUnrecorded(*newer)
+	}
 	return missingLicences(l, prefix, obs, paths)
+}
+
+func newerUnrecorded(writer string) error {
+	return fmt.Errorf("the read ledger was written by a newer mrw (%s) and is left as it is, so nothing this read licensed was recorded", writer)
 }
 
 // Test the same limits as save, even when l is a prospective ledger.
