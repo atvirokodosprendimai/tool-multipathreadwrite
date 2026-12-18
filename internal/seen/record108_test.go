@@ -3,6 +3,7 @@ package seen
 import (
 	"fmt"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -136,5 +137,95 @@ func TestLedgerEncodingDoesNotAllocatePerEntry(t *testing.T) {
 	}
 	if allocs >= entries {
 		t.Fatalf("%.0f allocations encoding %d entries", allocs, entries)
+	}
+}
+
+// A duplicate ends the sorted prefix. It still replaces the earlier whole
+// file, and neither an invalid row nor a long one may hide the next record.
+func TestLoadingAnUnorderedLedgerKeepsTheLastValidRecord(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	sha := SHA([]byte("body"))
+	long := strings.Repeat("x", 70<<10)
+	plant(t, root, header+"\n"+sha+"  -  a\n"+sha+"  -  b\n"+
+		sha+"  w1-2|1-2,5-6  a\nbad row\n"+sha+"  -  "+long+"\n"+sha+"    c\r")
+	got, err := Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Ledger{
+		"a":   {SHA: sha, Written: true, Shown: [][2]int{{1, 2}}, Spans: [][2]int{{1, 2}, {5, 6}}},
+		"b":   {SHA: sha},
+		long:  {SHA: sha},
+		"c\r": {SHA: sha, Spans: [][2]int{}},
+	}
+	checkLoadedLedger(t, got, want)
+}
+
+func checkLoadedLedger(t testing.TB, got, want Ledger) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("loaded %d records, want %d", len(got), len(want))
+	}
+	for key, o := range want {
+		if v, ok := got[key]; !ok || !reflect.DeepEqual(v, o) {
+			t.Fatalf("key %.80q: got %#v (present %v), want %#v", key, v, ok, o)
+		}
+	}
+}
+
+func savedLedger(t testing.TB, entries int) (string, Ledger) {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	want := Ledger{}
+	for i := range entries {
+		key := fmt.Sprintf("%04d  ą ", i)
+		o := Observation{SHA: SHA([]byte(key))}
+		if i%2 == 0 {
+			o.Spans = [][2]int{} // --count hashed the file but served no lines
+		}
+		want[key] = o
+	}
+	if err := Record(root, want); err != nil {
+		t.Fatal(err)
+	}
+	return root, want
+}
+
+// Load more than the grouped prefix. Scanner reuse and the switch back to
+// individual lines must preserve every record without copying each line.
+func TestLoadingWholeAndCountedFilesDoesNotAllocatePerEntry(t *testing.T) {
+	const entries = 9000
+	root, want := savedLedger(t, entries)
+
+	var got Ledger
+	allocs := testing.AllocsPerRun(3, func() {
+		var err error
+		got, err = Load(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	checkLoadedLedger(t, got, want)
+	if allocs >= entries/2 {
+		t.Fatalf("%.0f allocations loading %d records", allocs, entries)
+	}
+}
+
+func BenchmarkLoadLedger(b *testing.B) {
+	for _, entries := range []int{1, 693, 5950} {
+		b.Run(fmt.Sprint(entries), func(b *testing.B) {
+			root, want := savedLedger(b, entries)
+			var got Ledger
+			for b.Loop() {
+				var err error
+				got, err = Load(root)
+				if err != nil || len(got) != entries {
+					b.Fatalf("loaded %d records, want %d, err %v", len(got), entries, err)
+				}
+			}
+			checkLoadedLedger(b, got, want)
+		})
 	}
 }

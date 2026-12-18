@@ -338,16 +338,15 @@ func Load(root string) (Ledger, error) {
 
 // loadAll is the whole ledger of the checkout whose top is top.
 func loadAll(top string) (Ledger, error) {
-	l := Ledger{}
 	path, err := ReadPath(top)
 	if err != nil {
 		return nil, err
 	}
 	// ADR-109: a legacy ledger sits in the checkout; one that is not a regular
 	// file licenses nothing, and is not waited on.
-	f, _, err := regular.Open(path)
+	f, info, err := regular.Open(path)
 	if os.IsNotExist(err) || errors.Is(err, regular.ErrNotRegular) {
-		return l, nil
+		return Ledger{}, nil
 	}
 	if err != nil {
 		return nil, err
@@ -355,13 +354,25 @@ func loadAll(top string) (Ledger, error) {
 	defer func() { _ = f.Close() }()
 
 	sc := bufio.NewScanner(f)
-	sc.Split(scanLF)
+	// Scan the header on its own. Afterwards, a block of complete lines
+	// can share one immutable string instead of copying each scanner token.
+	const blockBytes = 8 << 10
+	var grouped bool
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if grouped {
+			if i := bytes.LastIndexByte(data[:min(len(data), blockBytes)], '\n'); i >= 0 {
+				return i + 1, data[:i], nil
+			}
+		}
+		return scanLF(data, atEOF)
+	})
 	// ADR-108: the loader reads a record as long as save may write.
 	// The initial buffer bounds the token too (bufio.Scanner takes the larger
 	// of max and cap(buf)), so it may not exceed the record bound.
-	sc.Buffer(make([]byte, min(64<<10, maxRecordBytes)), int(maxRecordBytes))
+	initial := min(64<<10, maxRecordBytes, max(4096, info.Size()))
+	sc.Buffer(make([]byte, initial), int(maxRecordBytes))
 	if !sc.Scan() {
-		return l, sc.Err()
+		return Ledger{}, sc.Err()
 	}
 	// A ledger without the current header is DISCARDED, not parsed.
 	//
@@ -385,10 +396,44 @@ func loadAll(top string) (Ledger, error) {
 		// IsStale, which the CLI consults to say so once.
 		return Ledger{}, nil
 	}
-	for sc.Scan() {
-		if p, obs, ok := parseLine(sc.Text()); ok {
+	// Size the map from a bounded prefix of the sorted records we save.
+	// A byte count alone mistakes one long record for thousands of keys.
+	// Stop grouping on disorder or damage so a few surviving keys cannot
+	// retain a whole file of duplicates or rejected lines.
+	grouped = true
+	var blocks []string
+	var last string
+	n := 0
+	for grouped && sc.Scan() {
+		block := sc.Text()
+		blocks = append(blocks, block)
+		for line := range strings.SplitSeq(block, "\n") {
+			n++
+			sha, rest, _ := strings.Cut(line, "  ")
+			_, path, _ := strings.Cut(rest, "  ")
+			if n >= 8192 || len(line) > blockBytes || sha == "" || path <= last {
+				grouped = false
+				break
+			}
+			last = path
+		}
+	}
+
+	// The estimate never decides what is licensed. Parse the entire last
+	// block even if the estimate stopped partway through it.
+	l := make(Ledger, n)
+	add := func(line string) {
+		if p, obs, ok := parseLine(line); ok {
 			l[p] = obs
 		}
+	}
+	for _, block := range blocks {
+		for line := range strings.SplitSeq(block, "\n") {
+			add(line)
+		}
+	}
+	for !grouped && sc.Scan() {
+		add(sc.Text())
 	}
 	// ADR-108: a line past the bound can only be an older binary's; it is
 	// discarded with the ledger, as a stale header is, never parsed loosely.
@@ -527,7 +572,7 @@ func DamageNotice(root string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	f, _, err := regular.Open(path)
+	f, info, err := regular.Open(path)
 	if os.IsNotExist(err) || errors.Is(err, regular.ErrNotRegular) {
 		return "", nil
 	}
@@ -537,7 +582,7 @@ func DamageNotice(root string) (string, error) {
 	// Read whole and closed before it is parsed: a Windows writer's rename
 	// retries for 100 ms (state.write) and an open handle without delete
 	// sharing blocks it, so the scan must not hold the file for the parse.
-	data, over, err := readBounded(f, maxScanBytes)
+	data, over, err := readBounded(f, info.Size(), maxScanBytes)
 	_ = f.Close()
 	if err != nil {
 		return "", err
@@ -545,27 +590,29 @@ func DamageNotice(root string) (string, error) {
 	if over {
 		return "", nil // past the bound: not scanned (ADR-144 T3)
 	}
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Split(scanLF)
-	sc.Buffer(make([]byte, min(64<<10, maxRecordBytes)), int(maxRecordBytes))
-	if !sc.Scan() {
-		return "", sc.Err()
+	// Match scanLF and Scanner's record bound. The LF takes one byte,
+	// and an unterminated record needs the same space to detect EOF.
+	first, body, _ := strings.Cut(data, "\n")
+	if int64(len(first)) >= maxRecordBytes {
+		return "", bufio.ErrTooLong
 	}
-	if f, _ := readHeader(sc.Text()); f != formatCurrent {
+	if f, _ := readHeader(first); f != formatCurrent {
 		return "", nil
 	}
 	ignored := 0
-	for sc.Scan() {
-		if _, _, ok := parseLine(sc.Text()); !ok {
+	for body != "" {
+		line, rest, _ := strings.Cut(body, "\n")
+		if int64(len(line)) >= maxRecordBytes {
+			return "mrw: the read ledger holds a line longer than mrw writes, so it has been discarded; " +
+				"read the files you mean to edit again.", nil
+		}
+		if _, ok := parseRecord(line, nil); !ok {
 			ignored++
 		}
+		body = rest
 	}
-	if errors.Is(sc.Err(), bufio.ErrTooLong) {
-		return "mrw: the read ledger holds a line longer than mrw writes, so it has been discarded; " +
-			"read the files you mean to edit again.", nil
-	}
-	if sc.Err() != nil || ignored == 0 {
-		return "", sc.Err()
+	if ignored == 0 {
+		return "", nil
 	}
 	return fmt.Sprintf("mrw: %d line(s) of the read ledger could not be understood and were ignored; "+
 		"a file they described counts as unread, so read the files you mean to edit again.", ignored), nil
@@ -576,11 +623,14 @@ func DamageNotice(root string) (string, error) {
 // hostile ledger could exhaust memory only here (ADR-144 T3).
 var maxScanBytes int64 = 64 << 20
 
-// readBounded reads r whole unless it holds more than max bytes, which it
-// reports as over without reading past max+1 (ADR-144 T3).
-func readBounded(r io.Reader, max int64) (data []byte, over bool, err error) {
-	data, err = io.ReadAll(io.LimitReader(r, max+1))
-	return data, int64(len(data)) > max, err
+// readBounded reads at most limit+1 bytes to detect an oversized ledger.
+// Size is only a hint. Parse slices of one string after closing the file.
+func readBounded(r io.Reader, size, limit int64) (string, bool, error) {
+	var b strings.Builder
+	b.Grow(int(min(max(size, 0), limit) + 1))
+	block := make([]byte, min(32<<10, max(4096, size), limit+1))
+	n, err := io.CopyBuffer(&b, io.LimitReader(r, limit+1), block)
+	return b.String(), n > limit, err
 }
 
 // scanLF splits the ledger on "\n" alone. bufio.ScanLines also drops a "\r"
@@ -604,12 +654,20 @@ func scanLF(data []byte, atEOF bool) (int, []byte, error) {
 // whole-file observation — a ledger written by an older mrw stays usable rather
 // than reading as "never seen".
 func parseLine(text string) (string, Observation, bool) {
+	var o Observation
+	path, ok := parseRecord(text, &o)
+	return path, o, ok
+}
+
+// parseRecord checks the wire format even with a nil destination. A damage
+// scan needs the same verdict as Load without expanding the span lists.
+func parseRecord(text string, dst *Observation) (string, bool) {
 	// Nothing is trimmed: the writer emits the path verbatim as the last field,
 	// so trimming the line turned an observation of "x " into a licence for "x"
-	// (ADR-068). scanLF has already removed the "\n" and nothing else.
+	// (ADR-068). Only the terminating "\n" has been removed.
 	sha, rest, ok := strings.Cut(text, "  ")
 	if !ok || sha == "" || rest == "" {
-		return "", Observation{}, false
+		return "", false
 	}
 	spans, path, ok := strings.Cut(rest, "  ")
 	// A file mrw wrote is "w" and the lines shown since (ADR-118); checked
@@ -619,26 +677,27 @@ func parseLine(text string) (string, Observation, bool) {
 		// read has shown (ADR-161): the licence is those lines, not the whole file.
 		shownPart, licensedPart, partial := strings.Cut(spans[1:], "|")
 		if spanShaped(shownPart) && (!partial || spanShaped(licensedPart)) {
-			shown := [][2]int{}
-			if shownPart != "" {
-				shown = parseSpans(shownPart)
+			if dst != nil {
+				*dst = Observation{SHA: sha, Written: true, Shown: parseSpans(shownPart)}
+				if partial {
+					dst.Spans = parseSpans(licensedPart)
+				}
 			}
-			o := Observation{SHA: sha, Written: true, Shown: shown}
-			if partial {
-				o.Spans = parseSpans(licensedPart)
-			}
-			return path, o, true
+			return path, true
 		}
 	}
 	// If the middle field is not span-shaped, this is the legacy two-field
 	// line and `rest` is the whole path, spaces and all.
 	if !ok || !spanShaped(spans) {
-		return rest, Observation{SHA: sha}, true // legacy: whole file
+		path, spans = rest, "-" // legacy: whole file
 	}
 	if path == "" {
-		return "", Observation{}, false
+		return "", false
 	}
-	return path, Observation{SHA: sha, Spans: parseSpans(spans)}, true
+	if dst != nil {
+		*dst = Observation{SHA: sha, Spans: parseSpans(spans)}
+	}
+	return path, true
 }
 
 // spanShaped reports whether s is the spans field rather than the first half of
@@ -657,8 +716,11 @@ func spanShaped(s string) bool {
 
 // parseSpans reads "-" (whole file), "" (nothing served) or "1-5,20-30".
 func parseSpans(s string) [][2]int {
-	if s == "-" {
+	switch s {
+	case "-":
 		return nil
+	case "":
+		return [][2]int{} // A count hashes the file but shows no lines.
 	}
 	// Each encoded run uses at least "1-1" and a separator. A long
 	// malformed string of commas alone must not size the slice by its count.

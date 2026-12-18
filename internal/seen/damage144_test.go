@@ -1,6 +1,7 @@
 package seen
 
 import (
+	"bufio"
 	"errors"
 	"os"
 	"strings"
@@ -131,8 +132,84 @@ func (r *endlessReader) Read(p []byte) (int, error) {
 }
 
 func TestTheScanBoundStopsTheReadAtTheBound(t *testing.T) {
-	data, over, err := readBounded(&endlessReader{}, 1<<10)
+	data, over, err := readBounded(&endlessReader{}, 0, 1<<10)
 	if err != nil || !over || len(data) != 1<<10+1 {
 		t.Errorf("readBounded = %d bytes, over %v, err %v; want %d bytes, over, no error", len(data), over, err, 1<<10+1)
+	}
+}
+
+func TestTheScanBoundUsesBytesReadEvenIfTheSizeChanges(t *testing.T) {
+	for _, size := range []int64{0, 1000} {
+		data, over, err := readBounded(strings.NewReader("aą"), size, 3)
+		if data != "aą" || over || err != nil {
+			t.Errorf("size hint %d: read %q, over %v, err %v", size, data, over, err)
+		}
+	}
+}
+
+// The scanner needs one byte for the LF or to detect EOF. DamageNotice
+// must agree with Load on both forms and on an oversized header.
+func TestDamageNoticeKeepsTheLoadersRecordBound(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	root := t.TempDir()
+	old := maxRecordBytes
+	t.Cleanup(func() { maxRecordBytes = old })
+	maxRecordBytes = 128
+	path := strings.Repeat("x", 121)
+	line := "h  -  " + path
+	prefix := header + "\nh  -  a\nbad\n"
+	for _, end := range []string{"\n", ""} {
+		plant(t, root, prefix+line+end)
+		got, err := Load(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkLoadedLedger(t, got, Ledger{"a": {SHA: "h"}, path: {SHA: "h"}})
+		if got, err := DamageNotice(root); err != nil || !strings.Contains(got, "1 line(s)") {
+			t.Fatalf("end %q: want just the bad line, got %q, %v", end, got, err)
+		}
+		plant(t, root, prefix+line+"\r"+end)
+		if l, err := Load(root); err != nil || len(l) != 0 {
+			t.Fatalf("end %q: loaded %d records, %v, want the whole ledger discarded", end, len(l), err)
+		}
+		if got, err := DamageNotice(root); err != nil || !strings.Contains(got, "discarded") {
+			t.Fatalf("end %q: want discard, got %q, %v", end, got, err)
+		}
+	}
+	plant(t, root, strings.Repeat("x", 128)+"\n")
+	if l, err := Load(root); len(l) != 0 || !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("oversized header: loaded %d records, %v", len(l), err)
+	}
+	if got, err := DamageNotice(root); got != "" || !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("oversized header: got %q, %v", got, err)
+	}
+}
+
+func TestDamageNoticeDoesNotCopyEveryRecord(t *testing.T) {
+	const entries = 1024
+	root, want := savedLedger(t, entries)
+	// A check needs to recognize the record, never to expand its intervals.
+	for path, o := range want {
+		if o.Whole() {
+			o.Written = true
+			o.Shown = [][2]int{{1, 2}}
+		}
+		o.Spans = [][2]int{{1, 2}, {7, 8}}
+		want[path] = o
+	}
+	plant(t, root, string(encodeLedger(want))+"broken\n")
+	var notice string
+	allocs := testing.AllocsPerRun(3, func() {
+		var err error
+		notice, err = DamageNotice(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !strings.HasPrefix(notice, "mrw: 1 line(s)") {
+		t.Fatalf("want exactly one bad line, got %q", notice)
+	}
+	if allocs >= entries {
+		t.Fatalf("%.0f allocations checking %d records", allocs, entries)
 	}
 }
