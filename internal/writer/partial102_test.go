@@ -46,7 +46,7 @@ func TestAPartialCommitRecordsWhatLanded(t *testing.T) {
 		t.Errorf("an unwritten file is recorded %v or dropped %v", wrote, gone)
 	}
 
-	// Drop runs before Record: an unlink of c.txt and a rename of b.txt onto
+	// Remove before merging: an unlink of c.txt and a rename of b.txt onto
 	// c.txt in one plan leave two records for c.txt, and c.txt is on disk.
 	root = checkout(t)
 	for name, body := range map[string]string{"b.txt": "b\n", "c.txt": "c\n"} {

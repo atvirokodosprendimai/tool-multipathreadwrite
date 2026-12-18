@@ -34,6 +34,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -729,33 +730,6 @@ func encodeSpans(dst *strings.Builder, o Observation) int64 {
 // enter afterLoad while the first still holds LOCK_EX.
 var beforeLock func()
 
-// Drop removes paths from the ledger. An unlinked file is gone; keeping its
-// observation would license a recreate against a SHA that no longer exists
-// on disk, or refuse a create because the ledger still names it.
-func Drop(root string, paths []string) error {
-	if len(paths) == 0 {
-		return nil
-	}
-	if beforeLock != nil {
-		beforeLock()
-	}
-	return withLock(root, func() error {
-		// ADR-150: a newer mrw's ledger is never written over.
-		if _, newer, err := Newer(root); err == nil && newer {
-			return nil
-		}
-		top, prefix := state.Checkout(root)
-		l, err := loadAll(top)
-		if err != nil {
-			return ledgerNotRead(err)
-		}
-		for _, p := range paths {
-			delete(l, storedKey(prefix, p))
-		}
-		return save(top, l)
-	})
-}
-
 // Forget empties the checkout's ledger and returns how many files it held
 // (ADR-175). It exists for a host that compacted its context: the model keeps
 // a summary, not the lines it was served, and the ledger would still license a
@@ -781,9 +755,10 @@ func Forget(root string) (int, error) {
 	return n, err
 }
 
-// Record merges observations into the ledger on disk and saves it. Paths absent
-// from obs keep whatever was recorded for them: one command observing two files
-// must not erase what another observed about a third.
+// Record removes the gone paths and then merges obs in a single ledger save.
+// An unlink and a rename onto the same path must leave the new file recorded
+// without inheriting the old entry's shown lines, even for identical bytes.
+// Paths absent from both keep whatever was recorded for them.
 //
 // Within one path the observations ACCUMULATE while the file is unchanged: two
 // reads of different ranges leave the caller having seen both. A different SHA
@@ -793,32 +768,30 @@ func Forget(root string) (int, error) {
 // ONE WRITER, EVEN ACROSS PROCESSES (ADR-038). The whole load-merge-save is
 // held under an exclusive lock on seen.lock, so N concurrent CLI processes
 // keep N entries. The format is unchanged.
-func Record(root string, obs map[string]Observation) error {
-	return Read{root: root}.Record(obs)
+func Record(root string, obs map[string]Observation, gone ...string) error {
+	return Read{root: root}.record([]map[string]Observation{obs}, nil, gone)
 }
 
 // Record commits the observations of one answer in order, in one ledger save.
 // An acknowledged read and a generated plan can both name the same path.
 func (r Read) Record(sets ...map[string]Observation) error {
-	return r.record(sets, nil)
+	return r.record(sets, nil, nil)
 }
 
 // RecordQuiet commits a quiet read with any acknowledgements. Since the
 // caller only gets a licence, check it before publishing either set (#702).
 func (r Read) RecordQuiet(ack, quiet map[string]Observation) error {
-	return r.record([]map[string]Observation{ack, quiet}, quiet)
+	return r.record([]map[string]Observation{ack, quiet}, quiet, nil)
 }
 
-func (r Read) record(sets []map[string]Observation, required map[string]Observation) error {
-	for _, obs := range sets {
-		if len(obs) != 0 {
-			if beforeLock != nil {
-				beforeLock()
-			}
-			return withLock(r.root, func() error { return r.merged(sets, required) })
-		}
+func (r Read) record(sets []map[string]Observation, required map[string]Observation, gone []string) error {
+	if len(gone) == 0 && !slices.ContainsFunc(sets, func(obs map[string]Observation) bool { return len(obs) != 0 }) {
+		return nil
 	}
-	return nil
+	if beforeLock != nil {
+		beforeLock()
+	}
+	return withLock(r.root, func() error { return r.merged(sets, required, gone) })
 }
 
 // RecordWithin is Record for a caller that must not wait: the ledger lock is
@@ -835,11 +808,12 @@ func (r Read) RecordWithin(obs map[string]Observation, wait time.Duration) error
 		return err
 	}
 	defer release()
-	return r.merged([]map[string]Observation{obs}, nil)
+	return r.merged([]map[string]Observation{obs}, nil, nil)
 }
 
-// merged is the load-merge-save both Records run under the ledger lock.
-func (r Read) merged(sets []map[string]Observation, required map[string]Observation) error {
+// merged runs under the ledger lock. Publish even when a removed path was
+// absent: a read already in flight must notice the change and recheck it.
+func (r Read) merged(sets []map[string]Observation, required map[string]Observation, gone []string) error {
 	root := r.root
 	// ADR-150: a newer mrw's ledger is never written over, so this read
 	// records nothing.
@@ -850,6 +824,9 @@ func (r Read) merged(sets []map[string]Observation, required map[string]Observat
 	l, err := loadAll(top)
 	if err != nil {
 		return ledgerNotRead(err)
+	}
+	for _, path := range gone {
+		delete(l, storedKey(prefix, path))
 	}
 	changed := r.changed()
 	var hasher FileHasher
@@ -891,8 +868,8 @@ func withLock(root string, fn func() error) error {
 // LockWrites takes this checkout's write lock and returns the function that
 // releases it; calling that function again does nothing (ADR-075). One mrw
 // writer holds it from apply through the ledger update, so two writers never
-// validate and commit at once. It is its own file, not seen.lock: Record and
-// Drop take seen.lock while it is held, and one process opening a lock a
+// validate and commit at once. It is its own file: Record takes seen.lock
+// while the write lock is held, and one process opening a lock a
 // second time waits on itself. The order is always this lock, then seen.lock;
 // a read takes only seen.lock.
 //

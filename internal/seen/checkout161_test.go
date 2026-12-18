@@ -81,7 +81,7 @@ func TestALedgerBelongsToTheCheckoutNotTheDirectory(t *testing.T) {
 	t.Run("a drop from the subdirectory removes only its own entry", func(t *testing.T) {
 		top := mk(".git", "sub")
 		rec(top, "c.go", filepath.Join("sub", "a.go"))
-		if err := Drop(filepath.Join(top, "sub"), []string{"a.go"}); err != nil {
+		if err := Record(filepath.Join(top, "sub"), nil, "a.go"); err != nil {
 			t.Fatal(err)
 		}
 		if l := load(top); !has(l, "c.go") || has(l, filepath.Join("sub", "a.go")) {

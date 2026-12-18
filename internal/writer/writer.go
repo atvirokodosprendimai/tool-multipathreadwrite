@@ -133,12 +133,7 @@ func applyCounted(root string, in []apply.Input, opt apply.Options) (apply.Resul
 	}
 	gen := bumpWrites(root)
 	wrote, gone := ledgerChanges(root, res, opt)
-	// Drop before Record: an unlink of c and a rename onto c in one plan leave
-	// two records for c, and the one that holds is the file on disk.
-	if lerr := seen.Drop(root, gone); lerr != nil {
-		return res, gen, ledgerFailed(m, err, lerr)
-	}
-	if lerr := seen.Record(root, wrote); lerr != nil {
+	if lerr := seen.Record(root, wrote, gone...); lerr != nil {
 		return res, gen, ledgerFailed(m, err, lerr)
 	}
 	return res, gen, syncLanded(err)

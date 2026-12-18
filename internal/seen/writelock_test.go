@@ -48,7 +48,7 @@ func TestAWriteLockExcludesASecondWriter(t *testing.T) {
 	release()
 }
 
-// ADR-075. Record and Drop take seen.lock inside the write lock, so the two are
+// ADR-075. Record takes seen.lock inside the write lock, so the two are
 // different files: one process opening the same lock a second time waits on
 // itself.
 func TestTheLedgerCanBeWrittenUnderTheWriteLock(t *testing.T) {

@@ -122,7 +122,7 @@ func TestANewerLedgerIsNeitherUsedNorOverwritten(t *testing.T) {
 	if err := Record(root, map[string]Observation{"b.go": {SHA: sha}}); err != nil {
 		t.Errorf("a read against a newer ledger failed: %v", err)
 	}
-	if err := Drop(root, []string{"a.go"}); err != nil {
+	if err := Record(root, nil, "a.go"); err != nil {
 		t.Errorf("a drop against a newer ledger failed: %v", err)
 	}
 	if got, err := os.ReadFile(p); err != nil || string(got) != body {
@@ -143,7 +143,7 @@ func TestANewerLedgerIsNeitherUsedNorOverwritten(t *testing.T) {
 		t.Error("a format number past int's range was not reported newer")
 	}
 	_ = Record(root, map[string]Observation{"b.go": {SHA: sha}})
-	_ = Drop(root, []string{"a.go"})
+	_ = Record(root, nil, "a.go")
 	if got, _ := os.ReadFile(p); string(got) != huge {
 		t.Errorf("a ledger whose format number is past int's range was written over: %q", got)
 	}
