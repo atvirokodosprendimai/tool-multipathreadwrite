@@ -5,6 +5,7 @@ package seen
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 )
@@ -31,6 +32,12 @@ func (r *repeatRead) refresh() bool {
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || st.Nlink != 1 {
+		return false
+	}
+	// On Darwin an ACL can allow writes and timestamp updates but
+	// deny replacement on the file or removal of children in its parent.
+	const deleteOK = 1 << 12 // _DELETE_OK in sys/unistd.h
+	if runtime.GOOS == "darwin" && syscall.Access(r.path, deleteOK) != nil {
 		return false
 	}
 	now := time.Now()
