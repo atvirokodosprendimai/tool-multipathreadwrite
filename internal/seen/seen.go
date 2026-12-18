@@ -338,6 +338,10 @@ func Load(root string) (Ledger, error) {
 
 // loadAll is the whole ledger of the checkout whose top is top.
 func loadAll(top string) (Ledger, error) {
+	return loadLedger(top, nil)
+}
+
+func loadLedger(top string, prior *repeatRead) (Ledger, error) {
 	path, err := ReadPath(top)
 	if err != nil {
 		return nil, err
@@ -387,7 +391,8 @@ func loadAll(top string) (Ledger, error) {
 	// Dropping it is cheap and cannot lose data: the ledger is a cache of
 	// observations, so the worst it costs is one re-read, and the failure
 	// direction is a refusal rather than a wrong write.
-	if f, _ := readHeader(sc.Text()); f != formatCurrent {
+	header := sc.Text()
+	if f, _ := readHeader(header); f != formatCurrent {
 		// EMPTY and nil, not an error. A stale ledger is a recoverable
 		// condition: Record calls Load first, so returning an error here would
 		// stop save from ever running, the v2 header would never be written,
@@ -395,6 +400,10 @@ func loadAll(top string) (Ledger, error) {
 		// never heal itself. Staleness travels out of band instead — see
 		// IsStale, which the CLI consults to say so once.
 		return Ledger{}, nil
+	}
+	if prior != nil && path == prior.path && header == ledgerHeader() {
+		prior.info = info
+		prior.size = int64(len(header)) + 1
 	}
 	// Size the map from a bounded prefix of the sorted records we save.
 	// A byte count alone mistakes one long record for thousands of keys.
@@ -422,8 +431,20 @@ func loadAll(top string) (Ledger, error) {
 	// The estimate never decides what is licensed. Parse the entire last
 	// block even if the estimate stopped partway through it.
 	l := make(Ledger, n)
+	if prior != nil && prior.info != nil {
+		prior.paths = make([]string, 0, n+1)
+	}
 	add := func(line string) {
-		if p, obs, ok := parseLine(line); ok {
+		p, obs, ok := parseLine(line)
+		// Never grow a second large buffer for a sparse record that the
+		// incoming read might replace with a whole-file licence.
+		if prior != nil && len(line) > blockBytes {
+			prior.info = nil
+		}
+		if prior != nil && prior.info != nil {
+			prior.checkLine(line, p, obs)
+		}
+		if ok {
 			l[p] = obs
 		}
 	}
@@ -438,6 +459,9 @@ func loadAll(top string) (Ledger, error) {
 	// ADR-108: a line past the bound can only be an older binary's; it is
 	// discarded with the ledger, as a stale header is, never parsed loosely.
 	if errors.Is(sc.Err(), bufio.ErrTooLong) {
+		if prior != nil {
+			prior.info = nil
+		}
 		return Ledger{}, nil
 	}
 	return l, sc.Err()
@@ -878,28 +902,45 @@ func (r Read) merged(sets []map[string]Observation, required map[string]Observat
 		return Unrecorded(root, required)
 	}
 	top, prefix := state.Checkout(root)
-	l, err := loadAll(top)
+	var prior *repeatRead
+	if canRefresh && r.before != nil && !r.uncertain && required == nil && len(sets) == 1 && len(gone) == 0 {
+		prior = &repeatRead{path: r.path}
+	}
+	l, err := loadLedger(top, prior)
 	if err != nil {
 		return ledgerNotRead(err)
+	}
+	if prior != nil && (prior.info == nil || prior.size != prior.info.Size()) {
+		prior = nil
 	}
 	for _, path := range gone {
 		delete(l, storedKey(prefix, path))
 	}
 	changed := r.changed()
 	var hasher FileHasher
+	identical := true
 	for _, obs := range sets {
 		for path, o := range obs {
 			k := storedKey(prefix, path)
 			if changed && l[k].SHA != o.SHA && !r.current(path, o.SHA, &hasher) {
 				continue
 			}
-			nr := merge(l[k], o)
+			old, held := l[k]
+			nr := merge(old, o)
 			// #721: a record that outgrew the bound is left out by save, and with
 			// it every licence the file already held. Spans cannot be coalesced
 			// (that would license the gaps), so the previous record of the same
 			// version stays and the lines that did not fit are not licensed.
-			if old, ok := l[k]; ok && old.SHA == o.SHA && recordSize(k, nr) > maxRecordBytes {
+			if held && old.SHA == o.SHA && recordSize(k, nr) > maxRecordBytes {
 				continue
+			}
+			if o.Written {
+				prior = nil
+			} else if prior != nil && (!held || !sameRecord(old, nr)) {
+				identical = false
+				if !held {
+					prior.paths = append(prior.paths, k)
+				}
 			}
 			l[k] = nr
 		}
@@ -908,6 +949,14 @@ func (r Read) merged(sets []map[string]Observation, required map[string]Observat
 		if err := missingLicences(l, prefix, required, licensedPaths(required)); err != nil {
 			return err
 		}
+	}
+	if prior != nil {
+		if identical && prior.refresh() {
+			return nil
+		}
+		// Reuse the sorted prefix, including when a read added keys.
+		// Every saved record still goes through the normal size check.
+		return saveBytes(top, encodeKeys(l, prior.paths))
 	}
 	return save(top, l)
 }
@@ -1108,6 +1157,10 @@ var afterSave func()
 // save writes the whole ledger, sorted so the file diffs cleanly and two runs
 // produce the same bytes.
 func save(root string, l Ledger) error {
+	return saveBytes(root, encodeLedger(l))
+}
+
+func saveBytes(root string, data []byte) error {
 	path, err := writePath(root)
 	if err != nil {
 		return err
@@ -1116,7 +1169,7 @@ func save(root string, l Ledger) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	if err := state.WriteSynced(path, encodeLedger(l), 0o600); err != nil {
+	if err := state.WriteSynced(path, data, 0o600); err != nil {
 		return ledgerNotUpdated(err)
 	}
 	if afterSave != nil {
@@ -1127,12 +1180,19 @@ func save(root string, l Ledger) error {
 
 // encodeLedger produces the sorted on-disk bytes for one save.
 func encodeLedger(l Ledger) []byte {
-	paths := make([]string, 0, len(l))
+	return encodeKeys(l, nil)
+}
+
+func encodeKeys(l Ledger, keys []string) []byte {
+	paths := keys[:0]
+	if keys == nil {
+		paths = make([]string, 0, len(l))
+	}
 	var size int64
-	for p, o := range l {
+	add := func(p string, o Observation) {
 		// A key holding a line feed would be read back as two records (ADR-161).
 		if !Recordable(p) {
-			continue
+			return
 		}
 		base := recordBaseSize(p, o)
 		spans := int64(len(o.Spans))
@@ -1145,32 +1205,49 @@ func encodeLedger(l Ledger) []byte {
 		estimate := base + 1 + 4*spans
 		if base+2+maxSpanBytes*spans > maxRecordBytes {
 			if base+4*spans-1 > maxRecordBytes {
-				continue
+				return
 			}
 			estimate = recordSize(p, o)
 			if estimate > maxRecordBytes {
-				continue
+				return
 			}
 		}
 		size += estimate
 		paths = append(paths, p)
 	}
+	if keys == nil {
+		for p, o := range l {
+			add(p, o)
+		}
+	} else {
+		for _, p := range keys {
+			add(p, l[p])
+		}
+	}
 	sort.Strings(paths)
 
 	var b bytes.Buffer
-	fmt.Fprintf(&b, "%s%d %s\n", headerTag, formatVersion, writerName())
+	b.WriteString(ledgerHeader())
+	b.WriteByte('\n')
 	// Bound the initial reservation even for a large ledger.
 	b.Grow(int(min(size, maxRecordBytes)))
 	for _, p := range paths {
-		o := l[p]
-		b.WriteString(o.SHA)
-		b.WriteString("  ")
-		encodeSpans(&b, o)
-		b.WriteString("  ")
-		b.WriteString(p)
+		encodeRecord(&b, p, l[p])
 		b.WriteByte('\n')
 	}
 	return b.Bytes()
+}
+
+func ledgerHeader() string {
+	return fmt.Sprintf("%s%d %s", headerTag, formatVersion, writerName())
+}
+
+func encodeRecord(b *bytes.Buffer, path string, o Observation) {
+	b.WriteString(o.SHA)
+	b.WriteString("  ")
+	encodeSpans(b, o)
+	b.WriteString("  ")
+	b.WriteString(path)
 }
 
 // Recordable says whether the ledger can hold a record under key k: a key holding
