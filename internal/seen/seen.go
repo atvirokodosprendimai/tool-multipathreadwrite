@@ -678,8 +678,9 @@ func parseSpans(s string) [][2]int {
 	return out
 }
 
-// A nil destination counts the exact on-disk bytes. When writing, stop once
-// the spans alone force the caller to discard the entire record (ADR-108).
+const maxSpanBytes = 42 // two signed 64-bit decimals, a comma and a dash
+
+// A nil destination counts the exact on-disk bytes without making a copy.
 func encodeSpans(dst *bytes.Buffer, o Observation) int64 {
 	var n int64
 	emit := func(p []byte) {
@@ -689,11 +690,8 @@ func encodeSpans(dst *bytes.Buffer, o Observation) int64 {
 		}
 	}
 	runs := func(spans [][2]int) {
-		var buf [42]byte // two signed 64-bit decimals, a comma and a dash
+		var buf [maxSpanBytes]byte
 		for i, s := range spans {
-			if dst != nil && n > maxRecordBytes {
-				return
-			}
 			p := buf[:0]
 			if i != 0 {
 				p = append(p, ',')
@@ -1071,24 +1069,37 @@ func encodeLedger(l Ledger) []byte {
 	var size int64
 	for p, o := range l {
 		// A key holding a line feed would be read back as two records (ADR-161).
-		base := recordBaseSize(p, o)
-		if !Recordable(p) || base > maxRecordBytes {
+		if !Recordable(p) {
 			continue
 		}
-		// Estimate a whole-file line ("  -  " and LF) plus a short run
-		// (",1-2") per range. Counting exactly would encode long spans twice.
-		size += base + 1
-		size += 4 * (int64(len(o.Spans)) + int64(len(o.Shown)))
+		base := recordBaseSize(p, o)
+		spans := int64(len(o.Spans))
+		if o.Written {
+			spans += int64(len(o.Shown))
+		}
+		// ADR-108. Reject a long line before it can grow and copy the ledger.
+		// Count exactly only between the shortest encoding (",1-2" per
+		// range, less the first comma) and the longest plus the "w|" markers.
+		estimate := base + 1 + 4*spans
+		if base+2+maxSpanBytes*spans > maxRecordBytes {
+			if base+4*spans-1 > maxRecordBytes {
+				continue
+			}
+			estimate = recordSize(p, o)
+			if estimate > maxRecordBytes {
+				continue
+			}
+		}
+		size += estimate
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
 
 	var b bytes.Buffer
 	fmt.Fprintf(&b, "%s%d %s\n", headerTag, formatVersion, writerName())
-	// Limit the initial reservation even if many records will be omitted.
+	// Bound the initial reservation even for a large ledger.
 	b.Grow(int(min(size, maxRecordBytes)))
 	for _, p := range paths {
-		start := b.Len()
 		o := l[p]
 		b.WriteString(o.SHA)
 		b.WriteString("  ")
@@ -1096,10 +1107,6 @@ func encodeLedger(l Ledger) []byte {
 		b.WriteString("  ")
 		b.WriteString(p)
 		b.WriteByte('\n')
-		// ADR-108: leave out the entire line if the loader could not read it.
-		if int64(b.Len()-start) > maxRecordBytes {
-			b.Truncate(start)
-		}
 	}
 	return b.Bytes()
 }

@@ -78,6 +78,35 @@ func TestALedgerRecordTheWriterSavesTheLoaderReads(t *testing.T) {
 	}
 }
 
+// A rejected last record must not copy a nearly full buffer of valid lines.
+func TestOmittedRecordDoesNotGrowLedger(t *testing.T) {
+	old := maxRecordBytes
+	t.Cleanup(func() { maxRecordBytes = old })
+	maxRecordBytes = 1000
+	sha := strings.Repeat("a", 64)
+	l := Ledger{}
+	for i := range 13 {
+		l[fmt.Sprintf("a%02d", i)] = Observation{SHA: sha}
+	}
+	prefix := encodeLedger(l)
+
+	// A count of spans alone cannot decide this: 100 short ranges fit,
+	// but four-digit endpoints put this line over the limit.
+	shown := make([][2]int, 100)
+	for i := range shown {
+		n := 1000 + 2*i
+		shown[i] = [2]int{n, n}
+	}
+	l["z"] = Observation{SHA: sha, Written: true, Shown: shown}
+	got := encodeLedger(l)
+	if string(got) != string(prefix) {
+		t.Fatal("omitting the last record changed the ledger bytes")
+	}
+	if cap(got) > cap(prefix) {
+		t.Fatalf("omitting the last record grew the ledger buffer from %d to %d bytes", cap(prefix), cap(got))
+	}
+}
+
 func TestLedgerEncodingDoesNotAllocatePerEntry(t *testing.T) {
 	const entries = 256
 	o := Observation{

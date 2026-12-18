@@ -54,12 +54,15 @@ func formatSpans(o Observation) string {
 }
 
 func TestSpanEncodingAndSize(t *testing.T) {
+	old := maxRecordBytes
+	t.Cleanup(func() { maxRecordBytes = old })
 	for _, tc := range []struct {
 		o    Observation
 		want string
 	}{
 		{Observation{}, "-"},
 		{Observation{Spans: [][2]int{}}, ""},
+		{Observation{Spans: [][2]int{{1, 2}}}, "1-2"},
 		{Observation{Spans: [][2]int{{1, 2}, {123, 456}}}, "1-2,123-456"},
 		{Observation{Written: true}, "w"},
 		{Observation{Written: true, Spans: [][2]int{}}, "w|"},
@@ -69,8 +72,18 @@ func TestSpanEncodingAndSize(t *testing.T) {
 		if got := formatSpans(tc.o); got != tc.want {
 			t.Errorf("encoded %q, want %q", got, tc.want)
 		}
-		if got, want := recordSize("ą b", tc.o), int64(len("sha  "+tc.want+"  ą b\n")); got != want {
-			t.Errorf("size of %q = %d, want %d", tc.want, got, want)
+		line := "sha  " + tc.want + "  ą b\n"
+		maxRecordBytes = int64(len(line))
+		if got := recordSize("ą b", tc.o); got != maxRecordBytes {
+			t.Errorf("size of %q = %d, want %d", tc.want, got, maxRecordBytes)
+		}
+		l := Ledger{"ą b": tc.o}
+		if got := encodeLedger(l); string(got) != header+"\n"+line {
+			t.Errorf("record %q at the limit encoded as %q", tc.want, got)
+		}
+		maxRecordBytes--
+		if got := encodeLedger(l); string(got) != header+"\n" {
+			t.Errorf("record %q one byte over the limit encoded as %q", tc.want, got)
 		}
 	}
 }
