@@ -125,14 +125,36 @@ func TestARepeatedReadStillRefusesAReadOnlyLedger(t *testing.T) {
 	}
 }
 
-func BenchmarkRepeatRead(b *testing.B) {
-	root, want := savedLedger(b, 5950)
+func TestARepeatedReadDoesNotAllocatePerEntry(t *testing.T) {
+	const entries = 5950
+	root, obs := repeatFixture(t, entries)
+	started := BeginRead(root)
+	allocs := testing.AllocsPerRun(3, func() {
+		if err := BeginRead(root).Record(obs); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !started.changed() {
+		t.Fatal("the read did not publish its observation")
+	}
+	if allocs >= entries/2 {
+		t.Fatalf("%.0f allocations checking %d records for a repeated read", allocs, entries)
+	}
+}
+
+func repeatFixture(t testing.TB, entries int) (string, Ledger) {
+	t.Helper()
+	root, want := savedLedger(t, entries)
 	const key = "0001  ą "
 	o, ok := want[key]
 	if !ok {
-		b.Fatal("fixture is missing the repeated key")
+		t.Fatal("fixture is missing the repeated key")
 	}
-	obs := Ledger{key: o}
+	return root, Ledger{key: o}
+}
+
+func BenchmarkRepeatRead(b *testing.B) {
+	root, obs := repeatFixture(b, 5950)
 	path, err := ReadPath(root)
 	if err != nil {
 		b.Fatal(err)

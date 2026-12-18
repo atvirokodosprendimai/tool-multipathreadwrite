@@ -26,7 +26,8 @@ func (r *repeatRead) checkLine(raw, path string, o Observation) {
 	}
 	r.line.Reset()
 	encodeRecord(&r.line, path, o)
-	if string(r.line.Bytes()) != raw {
+	// Buffer.String would allocate a copy for each record here.
+	if !bytes.Equal(r.line.Bytes(), []byte(raw)) {
 		r.info = nil
 		return
 	}
